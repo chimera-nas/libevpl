@@ -135,7 +135,7 @@ server_recv_write(
      * that is closing or closed, and the reply is dropped.  Count the reply
      * only if the connection is that way at the moment it is sent, as rpc2
      * tests it: the server bind may not have seen the close yet. */
-    if (conn->closed || evpl_bind_is_closing(conn->bind)) {
+    if (conn->state != EVPL_RPC2_CONN_OPEN || evpl_bind_is_closing(conn->bind)) {
         state->dropped_replies++;
     }
     reply.count     = call->count;

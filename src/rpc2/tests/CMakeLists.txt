@@ -97,6 +97,22 @@ macro(unit_test_rpc2_instance_args inst_name protocol port bin_name)
     endforeach()
 endmacro()
 
+# As unit_test_rpc2_instance_named, but the instance carries extra arguments
+# and so needs a name of its own -- one binary driven several ways over a
+# name-addressed transport, where a bare per-protocol name would collide.
+macro(unit_test_rpc2_instance_named_args inst_name protocol bin_name)
+    foreach(mech ${EVPL_MECHANISMS})
+        set(_test libevpl/rpc2/${inst_name}_${protocol}_${mech})
+
+        add_test(NAME ${_test}
+                 COMMAND ${RPC2_TEST_EXE_${bin_name}} -r ${protocol} -p 0 ${ARGN})
+
+        set_tests_properties(${_test} PROPERTIES
+            ENVIRONMENT "TEST_FILE=${RPC2_TEST_SRC_${bin_name}};EVPL_TEST_CORE_MECH=${mech};EVPL_TEST_SOCKET_DIR=${EVPL_TEST_SOCKET_DIR}"
+            TIMEOUT 30)
+    endforeach()
+endmacro()
+
 # As unit_test_rpc2_instance, but for a transport that names its peer rather
 # than addressing it -- AF_UNIX or inproc.  Neither contends for a port, so
 # neither needs a network namespace or the shared "evpl_net" lock, and both run
@@ -172,6 +188,7 @@ unit_test_rpc2(client_xid hello_world.x client_xid.c)
 unit_test_rpc2(server_discard hello_world.x server_discard.c)
 unit_test_rpc2(server_late_reply hello_world.x server_late_reply.c)
 unit_test_rpc2(server_request_end hello_world.x server_request_end.c)
+unit_test_rpc2(server_conn_closing hello_world.x server_conn_closing.c)
 unit_test_rpc2(server_inspect hello_world.x server_inspect.c)
 
 # The queue depth series is named by thread and shared by the contexts on it.
@@ -202,6 +219,7 @@ unit_test_rpc2_instance(client_xid STREAM_SOCKET_TCP 8104)
 unit_test_rpc2_instance(server_discard STREAM_SOCKET_TCP 8105)
 unit_test_rpc2_instance(server_late_reply STREAM_SOCKET_TCP 8108)
 unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
+unit_test_rpc2_instance(server_conn_closing STREAM_SOCKET_TCP 8120)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
 
 # One instance per service: the credential and verifier are common to all
@@ -273,6 +291,38 @@ unit_test_rpc2_instance_named(client_xid STREAM_INPROC)
 unit_test_rpc2_instance_named(server_discard STREAM_INPROC)
 unit_test_rpc2_instance_named(server_late_reply STREAM_INPROC)
 unit_test_rpc2_instance_named(server_request_end STREAM_INPROC)
+unit_test_rpc2_instance_named(server_conn_closing STREAM_INPROC)
+
+# Cross-thread calls abort.  Each mode forks a child that calls one API from a
+# second thread, so POSIX only; passes on the abort message naming the API.
+# Each entry is <mode>:<API name as printed in the abort message>.
+if(NOT WIN32)
+unit_test_rpc2(conn_owner_assert hello_world.x conn_owner_assert.c)
+
+foreach(mode_api send_reply:evpl_rpc2_send_reply
+                 discard:evpl_rpc2_discard_request
+                 call:evpl_rpc2_call
+                 client_disconnect:evpl_rpc2_client_disconnect
+                 get_private_data:evpl_rpc2_conn_get_private_data
+                 set_private_data:evpl_rpc2_conn_set_private_data
+                 get_next_xid:evpl_rpc2_conn_get_next_xid
+                 set_next_xid:evpl_rpc2_conn_set_next_xid
+                 gss_client_create:evpl_rpc2_gss_client_create
+                 visit_connections:evpl_rpc2_visit_connections
+                 server_connection_count:evpl_rpc2_server_connection_count
+                 get_application_tag:evpl_rpc2_conn_get_application_tag
+                 set_application_tag:evpl_rpc2_conn_set_application_tag)
+    string(REPLACE ":" ";" _parts ${mode_api})
+    list(GET _parts 0 mode)
+    list(GET _parts 1 api)
+    unit_test_rpc2_instance_named_args(conn_owner_${mode} STREAM_INPROC
+                                       conn_owner_assert -m ${mode})
+    foreach(mech ${EVPL_MECHANISMS})
+        set_tests_properties(libevpl/rpc2/conn_owner_${mode}_STREAM_INPROC_${mech}
+            PROPERTIES PASS_REGULAR_EXPRESSION "${api} called off the owner thread")
+    endforeach()
+endforeach()
+endif()
 unit_test_rpc2_instance_named(server_inspect STREAM_INPROC)
 unit_test_rpc2_instance_named(builtin_bool STREAM_INPROC)
 unit_test_rpc2_instance_named(rdma_ddp STREAM_INPROC)

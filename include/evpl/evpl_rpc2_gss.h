@@ -207,6 +207,9 @@ typedef void (*evpl_rpc2_gss_client_callback_t)(
  * The handshake is carried on the program's NULL procedure, as RFC 2203
  * section 5.2 requires, so the program must be one the peer serves.  status is
  * 0 on success; on failure the client is NULL and nothing needs freeing.
+ *
+ * Call it on the thread that owns the connection the context belongs to; any
+ * other thread aborts the process.
  */
 EVPL_RPC2_API void
 evpl_rpc2_gss_client_create(
@@ -225,6 +228,9 @@ evpl_rpc2_gss_client_create(
  * (RFC 2203 section 5.4) and releases the local one.  Best effort: the peer
  * expires contexts on its own schedule, so a destroy that never arrives costs
  * the peer a timeout rather than correctness.
+ *
+ * Call it on the thread that owns the connection the context belongs to; any
+ * other thread aborts the process.
  */
 EVPL_RPC2_API void
 evpl_rpc2_gss_client_destroy(

@@ -96,6 +96,26 @@ struct evpl_rpc2_notify {
 };
 
 
+/*
+ * Lifecycle of an rpc2 connection, all of it on the thread that owns it.
+ *
+ * OPEN: the transport is up.  When it goes down the connection is freed at
+ * once if no server request is outstanding, otherwise it becomes CLOSING.
+ * CLOSING: the transport is gone, but server requests received on it have not
+ * ended, and each still points here.  A reply sent now is dropped and its
+ * request ends; the last request to end frees the connection.
+ *
+ * Freed is not a state: it is the connection's memory being released, so no
+ * state value is ever read from a freed connection.  A server connection and
+ * a client connection that carries server programs (a backchannel) follow the
+ * same lifecycle.
+ */
+enum evpl_rpc2_conn_state {
+    EVPL_RPC2_CONN_OPEN    = 0,
+    EVPL_RPC2_CONN_CLOSING = 1,
+};
+
+
 struct evpl_rpc2_conn {
     enum evpl_protocol_id            protocol;
     int                              rdma;
@@ -125,10 +145,11 @@ struct evpl_rpc2_conn {
     /* Server requests received on this connection and not yet ended (replied
      * to or discarded).  A server may still be executing calls when the peer
      * goes away, and each of those requests keeps pointing here; so a
-     * connection that disconnects with any outstanding is only marked closed,
-     * and is freed when the last of them ends.  Their replies are not sent. */
+     * connection that disconnects with any outstanding becomes
+     * EVPL_RPC2_CONN_CLOSING, and is freed when the last of them ends.  Their
+     * replies are not sent. */
     int                              server_requests;
-    int                              closed;
+    enum evpl_rpc2_conn_state state;
 
     /* TCP record-mark reassembly accumulator (unused for RDMA).
      * Holds clones of payload iovecs from prior L=0 fragments. */
@@ -151,6 +172,22 @@ typedef void (*evpl_rpc2_notify_callback_t)(
     struct evpl_rpc2_notify *notify,
     void                    *private_data);
 
+/*
+ * Create an rpc2 thread.  Call it on the thread that runs `evpl`'s event
+ * loop: that thread becomes the owner of every connection and request on the
+ * rpc2 thread.  Nothing about a connection or a request is atomic or locked,
+ * so evpl_rpc2_call, evpl_rpc2_client_disconnect,
+ * evpl_rpc2_conn_get_private_data, evpl_rpc2_conn_set_private_data,
+ * evpl_rpc2_conn_get_next_xid, evpl_rpc2_conn_set_next_xid,
+ * evpl_rpc2_conn_get_application_tag, evpl_rpc2_conn_set_application_tag,
+ * evpl_rpc2_visit_connections, evpl_rpc2_server_connection_count,
+ * evpl_rpc2_gss_client_create, evpl_rpc2_gss_client_destroy,
+ * evpl_rpc2_discard_request and a reply sent through the program's reply
+ * dispatch must all be called on the owner thread.
+ * A call from another thread aborts the process in every build, and the
+ * message names the API.  The two address getters only read fields that do not
+ * change after connect and may be called from any thread.
+ */
 EVPL_RPC2_API struct evpl_rpc2_thread *
 evpl_rpc2_thread_init(
     struct evpl                *evpl,
@@ -258,6 +295,9 @@ evpl_rpc2_conn_get_private_data(
  * it.  Two calls outstanding on one connection must not share an XID: replies
  * are matched by XID, so the second would displace the first's pending record
  * and the first reply would be dropped as unknown.
+ *
+ * Both accessors must be called on the connection's owner thread; any other
+ * thread aborts the process.
  */
 EVPL_RPC2_API uint32_t
 evpl_rpc2_conn_get_next_xid(
@@ -270,11 +310,12 @@ evpl_rpc2_conn_set_next_xid(
 /*
  * Connection inspection.
  *
- * Call these only from the thread that runs the event loop of `thread`.  The
- * connection list and the per-connection counters are plain data with no
- * synchronization.  A visitor gets a copy of each connection's state: it must
- * not keep pointers into it, and must not create or close connections.  It
- * returns 0 to stop the walk early.
+ * Call these only from the thread that runs the event loop of `thread`; a call
+ * from any other thread aborts the process.  The connection list and the
+ * per-connection counters are plain data with no synchronization.  A visitor
+ * gets a copy of each connection's state: it must not keep pointers into it,
+ * and must not create or close connections.  It returns 0 to stop the walk
+ * early.
  *
  * Only connections accepted by a server are visited.  `limit` bounds how many
  * connections are examined; *truncated is set when some were left unvisited.
@@ -301,7 +342,8 @@ evpl_rpc2_visit_connections(
     void *private_data,
     int *truncated);
 
-/* Connections `server` has accepted on this thread that are still open. */
+/* Connections `server` has accepted on this thread that are still open.  Call
+ * it on the owner thread of `thread`; any other thread aborts the process. */
 EVPL_RPC2_API unsigned int
 evpl_rpc2_server_connection_count(
     struct evpl_rpc2_thread *thread,
@@ -309,7 +351,8 @@ evpl_rpc2_server_connection_count(
 
 /* An opaque value the application can attach to a connection and read back
  * during inspection, for example to identify the client the connection
- * belongs to.  It is 0 until set. */
+ * belongs to.  It is 0 until set.  Both accessors must be called on the
+ * connection's owner thread; any other thread aborts the process. */
 EVPL_RPC2_API uint64_t
 evpl_rpc2_conn_get_application_tag(
     struct evpl_rpc2_conn *conn);

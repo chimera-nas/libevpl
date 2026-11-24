@@ -317,7 +317,8 @@ evpl_rpc2_send_reply_dispatch(
  * may be touched afterwards.
  *
  * Exactly one of a reply or this call must end every server request, and it
- * must be made on the thread that received the call.  A request whose
+ * must be made on the thread that received the call: a call from another
+ * thread aborts the process.  A request whose
  * connection has disconnected must be released from inside the
  * EVPL_RPC2_NOTIFY_DISCONNECTED callback at the latest: the connection is
  * freed as soon as that callback returns.
