@@ -27,6 +27,12 @@ ONC RPC (also known as Sun RPC or RPC2) is the foundation for NFS and other dist
 
 An RPC2 thread belongs to the thread that called `evpl_rpc2_thread_init`, which must be the thread that runs the event loop. The connection and request APIs, such as `evpl_rpc2_call`, `evpl_rpc2_client_disconnect`, `evpl_rpc2_discard_request`, the private data and application tag accessors, `evpl_rpc2_visit_connections` and `evpl_rpc2_server_connection_count`, abort the process in every build if they are called from another thread. A consumer that needs to reach a connection from another thread must marshal the work onto the owner thread, for example with a doorbell. That includes sending a reply, or discarding a request, after an asynchronous step that completes on another thread.
 
+### Shutting down a thread
+
+`evpl_rpc2_thread_destroy(thread, drain_deadline_ms)` closes every connection on the thread and then drains. The drain keeps running the thread's event loop, so replies and discards the application makes while it runs are processed, and it returns only when every server request on the thread has ended and every connection, including one that disconnected with requests outstanding, has been freed. The request-end hook of each request has then run exactly once. libevpl does not end the requests on the application's behalf: the application must reply to or discard each request it holds.
+
+`drain_deadline_ms` bounds the wait. If any server request is still in flight when it expires, the process aborts with a message naming how many. When the deadline is longer than five seconds, a warning naming the requests still in flight is logged once, five seconds in. A drain that finishes sooner logs nothing. A deadline of 1000000000 ms (about 11 days) or more means no deadline: the drain waits indefinitely, and still logs the five second warning.
+
 ## Types
 
 ### Core Types

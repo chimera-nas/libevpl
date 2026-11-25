@@ -104,7 +104,7 @@ server_thread_shutdown(
     struct server_ctx *ctx = private_data;
 
     evpl_rpc2_server_detach(ctx->thread, ctx->server);
-    evpl_rpc2_thread_destroy(ctx->thread);
+    evpl_rpc2_thread_destroy(ctx->thread, 5000);
 } /* server_thread_shutdown */
 
 /*

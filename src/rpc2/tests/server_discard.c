@@ -252,7 +252,7 @@ main(
                        state.lost);
 
     evpl_rpc2_server_detach(thread, server);
-    evpl_rpc2_thread_destroy(thread);
+    evpl_rpc2_thread_destroy(thread, 5000);
     evpl_rpc2_server_destroy(server);
     evpl_destroy(evpl);
 

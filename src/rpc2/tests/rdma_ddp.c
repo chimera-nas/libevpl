@@ -525,7 +525,7 @@ main(
     evpl_rpc2_server_stop(server);
     evpl_rpc2_client_disconnect(thread, conn);
     evpl_rpc2_server_detach(thread, server);
-    evpl_rpc2_thread_destroy(thread);
+    evpl_rpc2_thread_destroy(thread, 5000);
     evpl_rpc2_server_destroy(server);
     /* Both TCP and RDMA modes now move iovecs (transferring ownership),
      * so caller does NOT need to release write_req_iov.

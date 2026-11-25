@@ -339,6 +339,45 @@ foreach(mode_api wrong_evpl_send_reply:evpl_rpc2_send_reply
     endforeach()
 endforeach()
 endif()
+
+# Thread destroy with requests in flight.  The deadline mode forks a child that
+# is expected to abort, so POSIX only.  warn and quiet run on the virtual
+# clock, so they take no real time; they and the death test use the
+# name-addressed in-process transport, which needs no port or namespace.
+if(NOT WIN32)
+unit_test_rpc2(server_shutdown_drain hello_world.x server_shutdown_drain.c)
+# detach_metric registers its own prometheus series.
+target_link_libraries(evpl_rpc2_server_shutdown_drain prometheus-c)
+
+unit_test_rpc2_instance_args(shutdown_drain_t60 STREAM_SOCKET_TCP 8121
+                             server_shutdown_drain -m t60)
+unit_test_rpc2_instance_named_args(shutdown_drain_t60 STREAM_INPROC
+                                   server_shutdown_drain -m t60)
+unit_test_rpc2_instance_named_args(shutdown_drain_deadline STREAM_INPROC
+                                   server_shutdown_drain -m deadline)
+unit_test_rpc2_instance_named_args(shutdown_drain_warn STREAM_INPROC
+                                   server_shutdown_drain -m warn)
+unit_test_rpc2_instance_named_args(shutdown_drain_nolimit STREAM_INPROC
+                                   server_shutdown_drain -m nolimit)
+unit_test_rpc2_instance_named_args(shutdown_drain_nolimit_wrap STREAM_INPROC
+                                   server_shutdown_drain -m nolimit_wrap)
+unit_test_rpc2_instance_named_args(shutdown_drain_quiet STREAM_INPROC
+                                   server_shutdown_drain -m quiet)
+unit_test_rpc2_instance_named_args(shutdown_drain_detach_metric STREAM_INPROC
+                                   server_shutdown_drain -m detach_metric)
+unit_test_rpc2_instance_named_args(shutdown_drain_mixed STREAM_INPROC
+                                   server_shutdown_drain -m mixed)
+
+foreach(mech ${EVPL_MECHANISMS})
+    # The deadline death test passes on the abort message naming the three
+    # held requests, and fails if the drain warned first: a deadline under
+    # five seconds never warns.
+    set_tests_properties(libevpl/rpc2/shutdown_drain_deadline_STREAM_INPROC_${mech}
+        PROPERTIES
+        PASS_REGULAR_EXPRESSION "rpc2 thread drain: 3 server requests still in flight after 100 ms"
+        FAIL_REGULAR_EXPRESSION "still draining")
+endforeach()
+endif()
 unit_test_rpc2_instance_named(server_inspect STREAM_INPROC)
 unit_test_rpc2_instance_named(builtin_bool STREAM_INPROC)
 unit_test_rpc2_instance_named(rdma_ddp STREAM_INPROC)
