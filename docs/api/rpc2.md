@@ -33,6 +33,8 @@ An RPC2 thread belongs to the thread that called `evpl_rpc2_thread_init`, which 
 
 `drain_deadline_ms` bounds the wait. If any server request is still in flight when it expires, the process aborts with a message naming how many. When the deadline is longer than five seconds, a warning naming the requests still in flight is logged once, five seconds in. A drain that finishes sooner logs nothing. A deadline of 1000000000 ms (about 11 days) or more means no deadline: the drain waits indefinitely, and still logs the five second warning.
 
+Stop and detach every server that listens on the thread before calling `evpl_rpc2_thread_destroy`. A listener that is still attached can accept a new connection after the connections were closed, and the drain then waits for it; the deadline counts requests, so with none in flight it never expires.
+
 ## Types
 
 ### Core Types
