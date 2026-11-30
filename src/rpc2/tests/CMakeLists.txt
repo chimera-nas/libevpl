@@ -229,9 +229,11 @@ if(HAVE_RDMACM AND EVPL_RDMA_TEST_IP)
     # Not unit_test_rpc2_instance: that runs every EVPL_MECHANISMS value inside
     # a network namespace, but this instance has a single mechanism and needs
     # the soft-RoCE address, which belongs to the host namespace.  The other
-    # rdma-label tests (src/core/rdmacm/tests) likewise run without netns, take
-    # -a ${EVPL_RDMA_TEST_IP} and use TIMEOUT 120, the RDMA lane's allowance for
-    # connection setup over Soft-RoCE.
+    # rdma-label tests (src/core/rdmacm/tests) likewise run without netns.
+    # Most take -a ${EVPL_RDMA_TEST_IP} and use TIMEOUT 120, the RDMA lane's
+    # allowance for connection setup over Soft-RoCE; receive_error,
+    # dgram_resize and close_pending take no -a and read the address from the
+    # environment; their timeouts are 20, 20 and 60.
     add_test(NAME libevpl/rpc2/server_read_disconnect_DATAGRAM_RDMACM_RC
              COMMAND $<TARGET_FILE:evpl_rpc2_server_read_disconnect>
                      -r DATAGRAM_RDMACM_RC -p 8207 -a ${EVPL_RDMA_TEST_IP} -c)

@@ -7,13 +7,13 @@
  * Closing an RDMA CM connection while RDMA operations are in flight and
  * queued.  Every operation completes exactly once, and before the client's
  * DISCONNECTED notification (each callback records whether it had already
- * been delivered; it never may have been): one the queue pair ran
+ * been delivered; it must not have been): one the queue pair ran
  * with the status the hardware gave it (0 if it finished, EIO if the close
  * flushed it), one still queued with ECONNRESET.  The bind is kept until the
- * hardware has returned every posted operation, so at least one flushed
- * operation reports EIO; and a closing bind posts nothing more, so at
- * least one reports ECONNRESET.  The library drops every reference it took
- * to the buffers.
+ * hardware has returned every posted operation.  Whether one is still in
+ * flight at the close is timing-dependent; main retries until one reports
+ * EIO.  A closing bind posts nothing more, so at least one operation reports
+ * ECONNRESET.  The library drops every reference it took to the buffers.
  *
  * Which operations were posted is read from the bind's outstanding count (the
  * gate's own counter) plus those already completed.  The error-count check
@@ -263,9 +263,11 @@ run(
         evpl_test_abort_if(operations[i].called != 1,
                            "%s: operation %d completed %d times, expected once",
                            name, i, operations[i].called);
-        /* A flushed completion polled after the bind was destroyed would
-         * show here: the gate keeps the bind, and so DISCONNECTED, back until
-         * every one is in. */
+        /* Operations that completed after DISCONNECTED show here.  A flushed
+         * completion polled after the bind was destroyed does not reach this
+         * check: its queue pair lookup is gone and the completion is dropped,
+         * so the operation is completed with ECONNRESET and trips the
+         * done + eio < posted check below. */
         evpl_test_abort_if(operations[i].after_disconnect,
                            "%s: operation %d completed after DISCONNECTED", name, i);
         evpl_test_abort_if(operations[i].status != 0 &&

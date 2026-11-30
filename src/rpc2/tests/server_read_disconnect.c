@@ -14,19 +14,20 @@
  * is that its connection, which the last request to end frees, is freed.  In
  * a sanitizer build LeakSanitizer reports the connection otherwise.  In any
  * build rpc2 aborts at the disconnect if a request is still waiting on a
- * read, which happens only if the read-completion guarantees (Tasks 1 and 2)
- * regress.
+ * read, which happens only if libevpl stops completing every RDMA read before
+ * DISCONNECTED.
  *
  * Over the RDMA CM how many reads the disconnect cuts short depends on timing:
  * in some runs the server dispatches every call first.  With -c the scenario
  * therefore repeats on a fresh connection, up to MAX_ROUNDS times, until a
- * round both cuts a read short and sends a reply after the disconnect (the
- * held call is answered into the closed connection); every round passes the
+ * round both cuts a read short and drops a reply (a call dispatched after the
+ * disconnect is answered, and rpc2 drops the reply); every round passes the
  * checks above.
  *
- * The test counts the replies the server sends after the held call has
- * disconnected the client; rpc2 must drop each of them.  -c requires at
- * least one such reply, and that the disconnect cut at least one read short.
+ * The test counts the replies the server sends while the connection is closed
+ * or its bind is closing, as the held call has disconnected the client; rpc2
+ * must drop each of them.  -c requires at least one such reply, and that the
+ * disconnect cut at least one read short.
  * Over the RDMA CM the repeated rounds make both a read cut short and a
  * dropped reply hold with high probability, and with -c the test fails if
  * none of the MAX_ROUNDS rounds met both.  The other runs require neither:
@@ -106,7 +107,6 @@ server_recv_write(
     uint64_t             index = call->offset;
     int                  i, rc;
 
-    (void) conn;
     (void) cred;
 
     evpl_test_abort_if(index >= NUM_CALLS, "call carried index %llu",
@@ -134,8 +134,12 @@ server_recv_write(
     }
 
     /* Calls whose reads finish after that are answered into a connection
-     * that is closing or closed; the reply is dropped. */
-    state->dropped_replies++;
+     * that is closing or closed, and the reply is dropped.  Count the reply
+     * only if the connection is that way at the moment it is sent, as rpc2
+     * tests it: the server bind may not have seen the close yet. */
+    if (conn->closed || evpl_bind_is_closing(conn->bind)) {
+        state->dropped_replies++;
+    }
     reply.count     = call->count;
     reply.committed = 1;
     rc              = state->prog->send_reply_WRITE(evpl, NULL, &reply, encoding);
@@ -352,7 +356,7 @@ main(
 
         evpl_test_info("round %d of at most %d: %d of %d calls dispatched, "
                        "%d cut short by the disconnect, "
-                       "%d replies sent after the disconnect",
+                       "%d replies dropped",
                        round, max_rounds, state.dispatched, NUM_CALLS, cut,
                        state.dropped_replies);
         /* With -c a round counts only if it cut a read short and the drop ran. */
@@ -366,7 +370,7 @@ main(
     }
     evpl_test_info("rounds used: %d", round);
     evpl_test_abort_if(require_cut && state.dropped_replies == 0,
-                       "no reply was sent after the disconnect; the drop never ran "
+                       "no reply was sent to a closed or closing connection; the drop never ran "
                        "(after %d rounds)", round);
     evpl_test_abort_if(require_cut && cut == 0,
                        "the disconnect cut no read short; the test proved nothing "

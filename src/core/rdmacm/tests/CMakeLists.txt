@@ -25,6 +25,7 @@ if(EVPL_RDMA_TEST_IP)
     unit_test(rdmacm receive_error receive_error.c)
     unit_test(rdmacm dgram_resize dgram_resize.c)
     unit_test(rdmacm close_pending close_pending.c)
+    unit_test(rdmacm close_during_connect close_during_connect.c)
     get_property(rdma_tests DIRECTORY PROPERTY TESTS)
     set_property(TEST ${rdma_tests} APPEND PROPERTY ENVIRONMENT
                  EVPL_TEST_RDMA_IP=${EVPL_RDMA_TEST_IP})

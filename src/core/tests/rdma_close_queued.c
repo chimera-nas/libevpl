@@ -10,24 +10,31 @@
  * notification too.
  *
  * Each callback is a probe: it records whether DISCONNECTED had already been
- * delivered on the client bind when it ran.  It never may have been: an
+ * delivered on the client bind when it ran.  It must not have been: an
  * application frees its per-connection state at DISCONNECTED.
  *
- * Four cases.  "INPROC unconnected" connects to an in-process name nobody
+ * Five cases.  "INPROC unconnected" connects to an in-process name nobody
  * listens on: the bind closes itself at once and has no channel, so the
  * transport never starts the operations queued on it and only the teardown
- * can complete them, with ECONNRESET.  "INPROC unconnected, chained" is the
- * same, except that the first write's callback queues one more read and one
- * more write on the bind while the teardown is completing the others; those
- * too complete once, with ECONNRESET, before DISCONNECTED.  "TCP_RDMA close"
- * and "INPROC close"
- * queue on a connected bind and close it in the same pass, so each
- * transport's own close path ends the operations; they may complete with 0 or
- * ECONNRESET, but never after DISCONNECTED.
+ * (evpl_bind_complete_rdma) can complete them, with ECONNRESET.  "INPROC
+ * unconnected, chained" is the same, except that the first write's callback
+ * queues one more read and one more write on the bind while the teardown is
+ * completing the others; those too complete once, with ECONNRESET, before
+ * DISCONNECTED.
  *
- * The connected TCP_RDMA and INPROC cases do not exercise
- * evpl_bind_complete_rdma: they check ordering and exactly-once only.  The
- * INPROC-unconnected case is the regression test for it.
+ * The connected cases, "TCP_RDMA close", "LIBFABRIC close" and "INPROC close",
+ * queue on a connected bind and close it in the same pass, so each transport's
+ * own close path ends the operations; they may complete with 0 or ECONNRESET,
+ * but never after DISCONNECTED.  The first write to complete queues one more
+ * read and one more write, as in the chained case.  TCP-emulated RDMA and
+ * libfabric complete or free the operations they had started and leave what is
+ * queued from a callback during their close to the teardown, so those two
+ * cases fail without evpl_bind_complete_rdma (the chained operations never
+ * complete; in libfabric, one that did start would be missing or doubled).
+ * INPROC flushes everything, chained operations included, before it closes, so
+ * "INPROC close" checks ordering and exactly-once only, not the teardown.
+ *
+ * An optional argument runs only the cases whose name starts with it.
  */
 
 #include <errno.h>
@@ -303,6 +310,8 @@ run_connected(
     int                           n;
 
     start_case(name);
+    chain          = 1;
+    num_operations = NUM_OPS + NUM_CHAINED;
 
     client   = loop();
     server   = loop();
@@ -348,19 +357,42 @@ run_connected(
     client = server = NULL;
 } /* run_connected */
 
+/* An optional argument names the cases to run, by prefix of their names;
+ * with none, all of them run. */
+static int
+selected(
+    const char *filter,
+    const char *name)
+{
+    return !filter || !strncmp(name, filter, strlen(filter));
+} /* selected */
+
 int
-main(void)
+main(
+    int   argc,
+    char *argv[])
 {
     struct evpl_global_config *config = evpl_global_config_init();
+    const char                *filter = argc > 1 ? argv[1] : NULL;
 
     evpl_global_config_set_buffer_size(config, REGION_SIZE);
     test_evpl_set_core_mech(config);
     evpl_init(config);
 
-    run_unconnected("INPROC unconnected", 0);
-    run_unconnected("INPROC unconnected, chained", 1);
-    run_connected("TCP_RDMA close", EVPL_DATAGRAM_TCP_RDMA, "127.0.0.1", 8371);
-    run_connected("INPROC close", EVPL_DATAGRAM_INPROC, "inproc://rdma-close-queued", 0);
+    if (selected(filter, "INPROC unconnected")) {
+        run_unconnected("INPROC unconnected", 0);
+        run_unconnected("INPROC unconnected, chained", 1);
+    }
+    if (selected(filter, "TCP_RDMA close")) {
+        run_connected("TCP_RDMA close", EVPL_DATAGRAM_TCP_RDMA, "127.0.0.1", 8371);
+    }
+    if (selected(filter, "LIBFABRIC close") &&
+        evpl_protocol_available(EVPL_DATAGRAM_LIBFABRIC_MSG)) {
+        run_connected("LIBFABRIC close", EVPL_DATAGRAM_LIBFABRIC_MSG, "127.0.0.1", 8372);
+    }
+    if (selected(filter, "INPROC close")) {
+        run_connected("INPROC close", EVPL_DATAGRAM_INPROC, "inproc://rdma-close-queued", 0);
+    }
 
     printf("Test PASSED\n");
     return 0;

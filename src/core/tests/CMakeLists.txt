@@ -17,9 +17,14 @@ foreach(mech ${EVPL_MECHANISMS})
                          PROPERTIES TIMEOUT 30)
 endforeach()
 
-# Queuing an RDMA operation from inside DISCONNECTED aborts.  In-process
-# only, so no namespace or port lock; passes on the abort message.  The test
-# forks so that it outlives the abort, hence POSIX only.
+# Queuing an RDMA operation from inside DISCONNECTED, or after it, aborts.
+# In-process only, so no namespace or port lock; each passes on the abort
+# message.  The test forks so that it outlives the abort, hence POSIX only.
+# The default registration runs the "read" scenario; "write", "stale" (a read
+# on the bind after it was destroyed) and "plain" (a bind whose protocol has no
+# RDMA) are registered below.  ctest
+# ignores the exit status of a test with PASS_REGULAR_EXPRESSION, so the
+# message is what these tests check.
 if(NOT WIN32)
     unit_test_local(core rdma_after_disconnect rdma_after_disconnect.c)
 
@@ -27,6 +32,21 @@ if(NOT WIN32)
         set_tests_properties(libevpl/core/rdma_after_disconnect_${mech}
                              PROPERTIES TIMEOUT 30
                              PASS_REGULAR_EXPRESSION "evpl_rdma_read on bind .* after its DISCONNECTED notification")
+
+        foreach(mode write stale plain)
+            if(mode STREQUAL "write")
+                set(_op write)
+            else()
+                set(_op read)
+            endif()
+            set(_test libevpl/core/rdma_after_disconnect_${mode}_${mech})
+            add_test(NAME ${_test}
+                     COMMAND $<TARGET_FILE:core_rdma_after_disconnect> ${mode})
+            set_tests_properties(${_test} PROPERTIES
+                TIMEOUT 30
+                PASS_REGULAR_EXPRESSION "evpl_rdma_${_op} on bind .* after its DISCONNECTED notification"
+                ENVIRONMENT "TEST_FILE=${CMAKE_CURRENT_SOURCE_DIR}/rdma_after_disconnect.c;EVPL_TEST_CORE_MECH=${mech};EVPL_TEST_SOCKET_DIR=${EVPL_TEST_SOCKET_DIR}")
+        endforeach()
     endforeach()
 endif()
 
