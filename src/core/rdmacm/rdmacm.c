@@ -516,12 +516,12 @@ evpl_rdmacm_event_callback(
 
             } else if (unlikely(!rdmacm_id->ud &&
                                 (bind->flags & EVPL_BIND_PENDING_CLOSED))) {
-                /* Closed while the connection was coming up.  Do not mark it
-                 * connected, which would let it post; take it down instead, so
-                 * the peer is not left half-open, and keep the bind until the
-                 * DISCONNECTED event arrives, as evpl_rdmacm_pending_close
-                 * does.  Unlike that path, which ignores the return of
-                 * rdma_disconnect, a failure here aborts. */
+                /* The application closed this bind while the connection was
+                 * coming up, and the close found nothing to disconnect yet.
+                 * Take the connection down now, so the peer is not left
+                 * half-open, and keep the bind until the DISCONNECTED event
+                 * arrives.  The application never gets CONNECTED for a bind it
+                 * has already closed. */
                 bind->flags |= EVPL_BIND_CLOSE_DEFERRED;
                 rc           = rdma_disconnect(rdmacm_id->id);
                 evpl_rdmacm_abort_if(rc, "rdma_disconnect: %s", strerror(errno));
@@ -2049,6 +2049,7 @@ evpl_rdmacm_pending_close(
     struct evpl_bind *bind)
 {
     struct evpl_rdmacm_id *rdmacm_id = evpl_bind_private(bind);
+    int                    rc;
 
     if (rdmacm_id->connected) {
         /* rdma_disconnect() is asynchronous: the cm_id stays valid and a
@@ -2057,10 +2058,12 @@ evpl_rdmacm_pending_close(
          * cm_id is not torn down, and so the core does not free the bind's
          * private state out from under the still-live cm_id. */
         bind->flags |= EVPL_BIND_CLOSE_DEFERRED;
-        /* The return value is ignored here, unlike the ESTABLISHED-while-
-         * closing branch of evpl_rdmacm_event_callback, which aborts on
-         * failure. */
-        rdma_disconnect(rdmacm_id->id);
+        /* If this fails, CLOSE_DEFERRED stays set and only a DISCONNECTED
+         * event, which may never come, clears it; log it. */
+        rc = rdma_disconnect(rdmacm_id->id);
+        if (rc) {
+            evpl_rdmacm_error("rdma_disconnect: %s", strerror(errno));
+        }
     }
 
     /* The cm_id is destroyed in evpl_rdmacm_close(), which the core invokes

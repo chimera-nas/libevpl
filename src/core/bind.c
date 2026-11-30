@@ -286,16 +286,20 @@ evpl_finish(
 } /* evpl_finish */
 
 /* Every RDMA read or write an application queues completes exactly once, and
- * before the bind's EVPL_NOTIFY_DISCONNECTED.  When a bind is destroyed its
- * transport has finished with it: TCP-emulated RDMA and libfabric completed
- * or freed their operations in their close, and RDMA CM does not let a bind
- * close while a posted operation's completion is still owed.  An operation
- * still on the rings was never started, or was given up without a
- * completion; complete each with ECONNRESET, as TCP-emulated RDMA does for
- * its own pending operations.  The library's references to their buffers
- * are released by evpl_bind_destroy, also before DISCONNECTED.  A callback
- * may queue another read or write on this bind, onto either ring, so both
- * are drained again until a whole pass finds them empty. */
+ * before the bind's EVPL_NOTIFY_DISCONNECTED.  By the time a bind is destroyed
+ * its transport has finished with it: TCP-emulated RDMA completes its started
+ * operations in its close, libfabric frees the posted contexts without a
+ * callback, and RDMA CM does not let a bind close while a posted RDMA read or
+ * write is still owed a completion.  INPROC does neither, so what is queued on
+ * an INPROC bind when it closes is still on the rings.  Whatever is on the
+ * rings here was never started, or was given up without a completion;
+ * complete each with ECONNRESET, as TCP-emulated RDMA does for its own
+ * started operations.  evpl_bind_destroy then releases the library's
+ * references to their buffers, also before DISCONNECTED.  A callback may queue
+ * another read or write on this bind, onto either ring, so both are drained
+ * again until a whole pass finds them empty.  A callback that queues its
+ * operation again on ECONNRESET therefore never ends the loop; the abort for
+ * queuing only arms once DISCONNECTING is set in evpl_bind_destroy. */
 static void
 evpl_bind_complete_rdma(
     struct evpl      *evpl,
@@ -356,7 +360,8 @@ evpl_bind_destroy(
     evpl_iovec_ring_clear(evpl, &bind->iovec_send);
     evpl_iovec_ring_clear(evpl, &bind->iovec_send_framed);
 
-    /* From here on nothing may be queued on the bind (see evpl_rdma_read). */
+    /* From here on no RDMA read or write may be queued: evpl_rdma_read and
+     * evpl_rdma_write abort on this flag (see evpl_rdma.h). */
     bind->flags |= EVPL_BIND_DISCONNECTING;
 
     if (bind->notify_callback) {

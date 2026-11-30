@@ -940,17 +940,19 @@ evpl_rpc2_send_reply(
         }
 
         /* The peer this call came from has disconnected while it executed.
-         * The capture above still ran -- a replay cache owes the answer to the
-         * client's retransmit on its next connection -- but there is nobody
-         * to send it to here.  The bind it would go out through is gone with
-         * the connection, or closing: nothing may be queued on it then, least
-         * of all RDMA writes into the peer's chunks.  conn->closed is tested
-         * first so the bind is never touched once the connection has gone. */
-        /* evpl_bind_is_closing also covers a local evpl_finish, so a reply
-         * after a server-side evpl_finish is dropped here too; rpc2 itself
-         * never calls evpl_finish. */
+        * The capture above still ran -- a replay cache owes the answer to the
+        * client's retransmit on its next connection -- but there is nobody
+        * to send it to here.  The bind it would go out through is gone with
+        * the connection, or closing: nothing may be queued on it then, least
+        * of all RDMA writes into the peer's chunks.  conn->closed is tested
+        * first so the bind is never touched once the connection has gone.
+        * evpl_bind_is_closing also covers a local evpl_finish, so a reply
+        * after one is dropped too; rpc2 itself never calls evpl_finish. */
         if (unlikely(request->conn->closed ||
                      evpl_bind_is_closing(request->bind))) {
+            evpl_rpc2_debug("rpc2 dropped the reply to xid %u: connection %s",
+                            request->xid,
+                            request->conn->closed ? "closed" : "closing");
             evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
             evpl_rpc2_request_free(request->thread, request);
             return 0;
@@ -1006,11 +1008,12 @@ evpl_rpc2_send_reply(
         rpc_reply.body.rbody.rreply.auth = error_stat;
     }
 
-    /* evpl_bind_is_closing also covers a local evpl_finish, so a reply
-     * after a server-side evpl_finish is dropped here too; rpc2 itself
-     * never calls evpl_finish. */
+    /* As above: the peer is gone or the bind is closing. */
     if (unlikely(request->conn->closed ||
                  evpl_bind_is_closing(request->bind))) {
+        evpl_rpc2_debug("rpc2 dropped the reply to xid %u: connection %s",
+                        request->xid,
+                        request->conn->closed ? "closed" : "closing");
         evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
         evpl_rpc2_request_free(request->thread, request);
         return 0;

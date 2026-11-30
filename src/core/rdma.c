@@ -48,15 +48,15 @@ evpl_rdma_read(
     struct evpl_dgram    *dgram;
     struct evpl_iovec    *iovec;
 
+    /* A use-after-close on any protocol; see evpl_rdma.h. */
+    evpl_core_abort_if(bind->flags & (EVPL_BIND_DISCONNECTING | EVPL_BIND_CLOSED),
+                       "evpl_rdma_read on bind %p after its DISCONNECTED notification",
+                       bind);
+
     if (unlikely(!protocol->rdma)) {
         callback(ENOTSUP, private_data);
         return;
     }
-
-    /* Its completion could only come after DISCONNECTED; see evpl_rdma.h. */
-    evpl_core_abort_if(bind->flags & (EVPL_BIND_DISCONNECTING | EVPL_BIND_CLOSED),
-                       "evpl_rdma_read on bind %p after its DISCONNECTED notification",
-                       bind);
 
     for (i = 0; i < niov; ++i) {
         /* Clone instead of move so app keeps their reference.
@@ -100,15 +100,15 @@ evpl_rdma_write(
     int                   i, length = 0;
     struct evpl_protocol *protocol = bind->protocol;
 
+    /* A use-after-close on any protocol; see evpl_rdma.h. */
+    evpl_core_abort_if(bind->flags & (EVPL_BIND_DISCONNECTING | EVPL_BIND_CLOSED),
+                       "evpl_rdma_write on bind %p after its DISCONNECTED notification",
+                       bind);
+
     if (unlikely(!protocol->rdma)) {
         callback(ENOTSUP, private_data);
         return;
     }
-
-    /* Its completion could only come after DISCONNECTED; see evpl_rdma.h. */
-    evpl_core_abort_if(bind->flags & (EVPL_BIND_DISCONNECTING | EVPL_BIND_CLOSED),
-                       "evpl_rdma_write on bind %p after its DISCONNECTED notification",
-                       bind);
 
     if (unlikely(niov == 0)) {
         return;
