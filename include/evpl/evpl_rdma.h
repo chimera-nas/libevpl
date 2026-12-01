@@ -20,6 +20,29 @@ EVPL_API void evpl_rdma_get_address(
     uint32_t          *r_key,
     uint64_t          *r_address);
 
+/*
+ * Queue a one-sided RDMA read or write on a connected bind.  callback runs
+ * exactly once for every operation, on the bind's thread, also when the
+ * connection closes first: with 0 when the operation completed, otherwise
+ * with a non-zero errno.  An operation still queued when the close completes
+ * the operations gets ECONNRESET.  One the transport had already started
+ * gets the transport's error: EIO on RDMA CM, for any work completion that
+ * failed, flushed or not, and ECONNRESET elsewhere.  Every callback runs
+ * before the bind's EVPL_NOTIFY_DISCONNECTED, never after it, so state the
+ * application frees at DISCONNECTED is never called into.  By DISCONNECTED
+ * the library has dropped its references to iov.
+ *
+ * Queuing an operation from inside DISCONNECTED, or after it, is a
+ * use-after-close and aborts the process, whatever the bind's protocol; the
+ * abort catches it only until libevpl reuses the bind.  An operation queued
+ * from a completion callback while the close is still completing operations
+ * is itself completed with ECONNRESET, so a callback that queues its
+ * operation again on that status never lets the close finish.
+ *
+ * On a bind whose protocol has no RDMA, callback runs at once with ENOTSUP,
+ * from inside the call; that case still completes exactly once.
+ * evpl_rdma_write with niov == 0 queues nothing and does not call callback.
+ */
 EVPL_API void evpl_rdma_read(
     struct evpl       *evpl,
     struct evpl_bind  *bind,

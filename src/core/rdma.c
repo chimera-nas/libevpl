@@ -8,6 +8,7 @@
 #include "core/bind.h"
 #include "core/protocol.h"
 #include "core/evpl.h"
+#include "core/logging.h"
 
 SYMBOL_EXPORT void
 evpl_rdma_get_address(
@@ -46,6 +47,11 @@ evpl_rdma_read(
     int                   i, length = 0;
     struct evpl_dgram    *dgram;
     struct evpl_iovec    *iovec;
+
+    /* A use-after-close on any protocol; see evpl_rdma.h. */
+    evpl_core_abort_if(bind->flags & (EVPL_BIND_DISCONNECTING | EVPL_BIND_CLOSED),
+                       "evpl_rdma_read on bind %p after its DISCONNECTED notification",
+                       bind);
 
     if (unlikely(!protocol->rdma)) {
         callback(ENOTSUP, private_data);
@@ -93,6 +99,11 @@ evpl_rdma_write(
     struct evpl_iovec    *iovec;
     int                   i, length = 0;
     struct evpl_protocol *protocol = bind->protocol;
+
+    /* A use-after-close on any protocol; see evpl_rdma.h. */
+    evpl_core_abort_if(bind->flags & (EVPL_BIND_DISCONNECTING | EVPL_BIND_CLOSED),
+                       "evpl_rdma_write on bind %p after its DISCONNECTED notification",
+                       bind);
 
     if (unlikely(!protocol->rdma)) {
         callback(ENOTSUP, private_data);
