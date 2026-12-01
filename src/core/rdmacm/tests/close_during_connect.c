@@ -172,14 +172,27 @@ run(
         evpl_sleep_us(1000);
     }
 
-    /* Only the server: it accepts, and reports CONNECTED.  The client's
-     * ESTABLISHED is then waiting for the client's next pass. */
-    for (n = 0; n < 2000 && !server_connected; n++) {
+    /* Only the server: it accepts the request, which queues the client's
+     * ESTABLISHED.  On soft-RoCE the server does not report CONNECTED until
+     * the client has run, so this waits for the accept (server_bind) instead;
+     * the client is not pumped, so its ESTABLISHED stays waiting. */
+    for (n = 0; n < 2000 && !server_bind; n++) {
         evpl_continue(server);
         evpl_sleep_us(1000);
     }
 
-    exercised = server_connected && !client_connected;
+    evpl_test_info("before the close: server_connected=%d client_connected=%d",
+                   (int) server_connected, (int) client_connected);
+
+    /* The branch under test is reached only if the client's ESTABLISHED is
+     * still waiting when the close is queued.  A mutant that removes the
+     * branch makes the client report CONNECTED for the closed bind, which the
+     * checks below catch. */
+    for (n = 0; n < 20; n++) {
+        evpl_continue(server);
+        evpl_sleep_us(1000);
+    }
+    exercised = server_bind && !client_connected;
 
     if (exercised) {
         evpl_rdma_get_address(server, server_bind, &remote, &key, &raddr);
@@ -200,13 +213,13 @@ run(
     /* The flag is set at once; the client has not seen ESTABLISHED yet. */
     evpl_close(client, client_bind);
 
-    for (n = 0; n < 10000 && !(client_disconnected && (server_disconnected || !server_connected)); n++) {
+    for (n = 0; n < 10000 && !(client_disconnected && (server_disconnected || !exercised)); n++) {
         evpl_continue(client);
         evpl_continue(server);
         evpl_sleep_us(1000);
     }
     evpl_test_abort_if(!client_disconnected, "the client never reported DISCONNECTED");
-    evpl_test_abort_if(server_connected && !server_disconnected,
+    evpl_test_abort_if(exercised && !server_disconnected,
                        "the server was left connected: the peer is half-open");
 
     for (n = 0; n < 32; n++) {
