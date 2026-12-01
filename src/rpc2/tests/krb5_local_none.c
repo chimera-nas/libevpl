@@ -185,3 +185,48 @@ krb5_local_unwrap(
     (void) out_len;
     return -1;
 } /* krb5_local_unwrap */
+
+struct krb5_local_service *
+krb5_local_default_service(struct krb5_local *kl)
+{
+    (void) kl;
+    return NULL;
+} /* krb5_local_default_service */
+
+struct krb5_local_service *
+krb5_local_service_add(
+    struct krb5_local *kl,
+    const char        *name)
+{
+    (void) kl;
+    (void) name;
+    return NULL;
+} /* krb5_local_service_add */
+
+const char *
+krb5_local_service_name(const struct krb5_local_service *svc)
+{
+    (void) svc;
+    return "";
+} /* krb5_local_service_name */
+
+int
+krb5_local_accept_any(struct krb5_local *kl)
+{
+    (void) kl;
+    return -1;
+} /* krb5_local_accept_any */
+
+struct krb5_local_identity *
+krb5_local_identity_create_for(
+    struct krb5_local         *kl,
+    const char                *name,
+    struct krb5_local_service *named,
+    struct krb5_local_service *key_of)
+{
+    (void) kl;
+    (void) name;
+    (void) named;
+    (void) key_of;
+    return NULL;
+} /* krb5_local_identity_create_for */

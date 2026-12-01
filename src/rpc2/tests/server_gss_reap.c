@@ -85,6 +85,7 @@ static struct HELLO_V1           *g_prog;
 static struct evpl_rpc2_encoding *g_held;       /* the GREET the server holds */
 static int                        g_ended;      /* requests whose end hook ran */
 static int                        g_srv_gone;   /* server connections closed */
+static char                       g_acceptor[256]; /* the held GREET's acceptor */
 
 #define GREET_HOLD_ID 9
 
@@ -851,6 +852,44 @@ test_no_lifetime_from_provider_means_no_expiry(void)
     reap_destroy(h2, 2);
     reap_destroy(h4, 1);
 } /* test_no_lifetime_from_provider_means_no_expiry */
+
+/* A provider that cannot name the acceptor of a completed context has it
+ * refused, as a failed accept would be: the INIT answers CTXPROBLEM, the
+ * half-built context is destroyed once and leaves the table, and the next
+ * INIT works. */
+static void
+test_acceptor_name_failure_refuses_context(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint64_t                   d0;
+    uint32_t                   handle = 0;
+    int                        outcome;
+
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    evpl_rpc2_gss_get_stats(&s0);
+    d0 = gss_stub_destroy_count();
+
+    gss_stub_set_acceptor_name_fails(1);
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &handle);
+    gss_stub_set_acceptor_name_fails(0);
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                       "INIT whose acceptor cannot be named must answer "
+                       "CTXPROBLEM, got %d", outcome);
+
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != s0.live,
+                       "refused context leaked: %llu -> %llu",
+                       (unsigned long long) s0.live,
+                       (unsigned long long) s1.live);
+    evpl_test_abort_if(gss_stub_destroy_count() != d0 + 1,
+                       "refused context destroyed %llu times, expected 1",
+                       (unsigned long long) (gss_stub_destroy_count() - d0));
+
+    reap_establish(&handle);
+    evpl_test_abort_if(reap_data_call(handle, 1) != OUT_SUCCESS,
+                       "a context made after the refusal must work");
+    reap_destroy(handle, 2);
+} /* test_acceptor_name_failure_refuses_context */
 
 /*
  * A handshake that asked for another leg and was abandoned has no expiry but
@@ -2000,6 +2039,83 @@ reap_peer_leaves(void)
     g_fd = reap_connect();
 } /* reap_peer_leaves */
 
+/* The acceptor the server reports for a call under `handle`: a GREET is held,
+ * its credential read, and the reply delivered. */
+static void
+reap_expect_acceptor(
+    const char *what,
+    uint32_t    handle,
+    uint32_t    seq,
+    const char *want)
+{
+    uint8_t  results[512];
+    uint32_t results_len = sizeof(results);
+
+    snprintf(g_acceptor, sizeof(g_acceptor), "(not called)");
+    reap_hold_greet(build_integ_greet, handle, seq);
+    evpl_test_abort_if(strcmp(g_acceptor, want),
+                       "%s: acceptor '%s', expected '%s'", what, g_acceptor,
+                       want);
+    reap_release_held();
+    evpl_test_abort_if(reap_recv_reply(g_fd, results, &results_len) !=
+                       OUT_SUCCESS, "%s: the reply was not delivered", what);
+} /* reap_expect_acceptor */
+
+/* A provider without acceptor_name gets contexts whose acceptor is empty, and
+ * they work; the stub's own callback, as the control, names its acceptor. */
+static void
+test_no_acceptor_name_from_provider_means_empty_acceptor(void)
+{
+    uint32_t h1, h2;
+
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    evpl_rpc2_set_gss_provider(g_thread,
+                               gss_stub_provider_without_acceptor_name(), NULL);
+    reap_establish(&h1);
+    evpl_rpc2_set_gss_provider(g_thread, gss_stub_provider(), NULL);
+    reap_establish(&h2);
+
+    reap_expect_acceptor("provider without acceptor_name", h1, 1, "");
+    reap_expect_acceptor("provider with acceptor_name", h2, 1,
+                         "stub-acceptor@LIBEVPL.TEST");
+    reap_destroy(h1, 2);
+    reap_destroy(h2, 2);
+} /* test_no_acceptor_name_from_provider_means_empty_acceptor */
+
+/* acceptor_name is called once per context, on the leg that completes the
+ * handshake: not on a leg that asks for another, nor on later calls. */
+static void
+test_acceptor_name_called_once_on_completing_leg(void)
+{
+    uint64_t c0;
+    uint32_t h;
+
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    c0 = gss_stub_acceptor_name_count();
+
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_CONTINUE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_test_abort_if(reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &h) !=
+                       OUT_SUCCESS, "the first leg failed");
+    evpl_test_abort_if(gss_stub_acceptor_name_count() != c0,
+                       "acceptor_name called on a leg that asked for another");
+    evpl_test_abort_if(reap_init_leg(g_fd, 1, &h, TOKEN_GOOD, NULL) !=
+                       OUT_SUCCESS, "the completing leg failed");
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_test_abort_if(gss_stub_acceptor_name_count() != c0 + 1,
+                       "acceptor_name called %llu times by the handshake, "
+                       "expected 1",
+                       (unsigned long long) (gss_stub_acceptor_name_count() -
+                                             c0));
+
+    reap_expect_acceptor("two-leg handshake", h, 1,
+                         "stub-acceptor@LIBEVPL.TEST");
+    evpl_test_abort_if(gss_stub_acceptor_name_count() != c0 + 1,
+                       "acceptor_name called again by a DATA call");
+    reap_destroy(h, 2);
+} /* test_acceptor_name_called_once_on_completing_leg */
+
 struct detach_mark {
     int                        ended;
     uint64_t                   mics, wraps;
@@ -2229,6 +2345,12 @@ static const struct reap_test reap_tests[] = {
       test_indefinite_lifetime_has_no_expiry },
     { "no_lifetime_from_provider_means_no_expiry",
       test_no_lifetime_from_provider_means_no_expiry },
+    { "acceptor_name_failure_refuses_context",
+      test_acceptor_name_failure_refuses_context },
+    { "no_acceptor_name_from_provider_means_empty_acceptor",
+      test_no_acceptor_name_from_provider_means_empty_acceptor },
+    { "acceptor_name_called_once_on_completing_leg",
+      test_acceptor_name_called_once_on_completing_leg },
     { "abandoned_continue_needed_is_reaped_with_one_destroy",
       test_abandoned_continue_needed_is_reaped_with_one_destroy },
     { "replay_and_bad_mic_do_not_keep_a_context_alive",
@@ -2311,6 +2433,8 @@ server_recv_greet(
     void                      *private_data)
 {
     evpl_test_abort_if(call->id != GREET_HOLD_ID, "unexpected GREET call");
+    snprintf(g_acceptor, sizeof(g_acceptor), "%s",
+             cred && cred->gss.acceptor ? cred->gss.acceptor : "(none)");
     encoding->request_end_cb      = reap_request_end;
     encoding->request_end_private = NULL;
     g_held                        = encoding;

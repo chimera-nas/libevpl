@@ -72,17 +72,22 @@ struct evpl_rpc2_cred {
      * Populated when flavor == EVPL_RPC2_AUTH_RPCSEC_GSS and the request
      * carried an established context (a DATA request).  principal is the
      * authenticated GSS source name (e.g. "user@REALM" or "nfs/host@REALM");
-     * service is one of EVPL_RPC2_GSS_SVC_*.  gss_ctx is the opaque provider
-     * context cookie, for callers that need to re-key off it.
+     * acceptor is the name the mechanism reported for the accepting side of
+     * the context (for Kerberos, the principal of the keytab entry whose key
+     * decrypted the ticket), empty when it reported none; service is one of
+     * EVPL_RPC2_GSS_SVC_*.  gss_ctx is the opaque provider context cookie,
+     * for callers that need to re-key off it.
      */
     struct {
         const char                  *principal;
+        const char                  *acceptor;
         uint32_t                     service;
         void                        *gss_ctx;
         /* Client side: the established context a call travels under.  Set by
          * a caller building a credential to SEND; NULL in the credential a
-         * server RECEIVES, where the three fields above describe the peer
-         * instead. */
+         * server RECEIVES, where the fields above describe the context the
+         * call arrived under instead: principal names the peer, acceptor the
+         * server's own side. */
         struct evpl_rpc2_gss_client *client;
     } gss;
 };

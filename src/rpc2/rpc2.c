@@ -146,6 +146,7 @@ struct evpl_rpc2_request {
     uint32_t                              gss_handle;
     uint32_t                              gss_seq;
     char                                  gss_principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
+    char                                  gss_acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
     /* Pre-computed reply verifier (e.g. a GSS MIC).  When reply_verf_flavor
      * is RPCSEC_GSS, evpl_rpc2_send_reply emits this as the accepted-reply
      * verifier instead of an AUTH_NONE verifier.  reply_verf_data is owned
@@ -1512,6 +1513,8 @@ struct evpl_rpc2_gss_context {
     uint32_t                      seq_high;
     uint64_t                      seq_mask;
     char                          principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
+    /* The accepting side's name as the provider reported it at completion. */
+    char                          acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
     uint64_t                      expiry_ns; /* monotonic; 0 = no expiry */
     uint64_t                      last_used_ns; /* monotonic */
     /* Eviction at the cap takes the head of lru (least recently used).  The
@@ -1535,13 +1538,13 @@ struct evpl_rpc2_gss_context {
  *
  * evpl_rpc2_gss_lock protects the table, its lists, the counters, and each
  * context's replay window and last-used time.  It is held only for those, and
- * for the provider's accept() and context_time() calls, which run once when a
- * context is established; it is NOT held across the per-message crypto
- * (get_mic, verify_mic, wrap, unwrap), which used to make every krb5i and
- * krb5p request on every thread queue behind one another.  A request takes a
- * reference on its context under the lock, does its crypto under that
- * context's own use_lock, and drops the reference.  Lock order: the table lock
- * is never taken while a use_lock is held.
+ * for the provider's accept(), acceptor_name() and context_time() calls, which
+ * run once when a context is established; it is NOT held across the
+ * per-message crypto (get_mic, verify_mic, wrap, unwrap), which used to make
+ * every krb5i and krb5p request on every thread queue behind one another.  A
+ * request takes a reference on its context under the lock, does its crypto
+ * under that context's own use_lock, and drops the reference.  Lock order: the
+ * table lock is never taken while a use_lock is held.
  *
  * The provider's destroy() runs without the table lock, on whichever thread
  * drops the last reference: by then the context has left the table and no
@@ -2897,6 +2900,17 @@ evpl_rpc2_gss_handle_init(
                                       ctx->principal, sizeof(ctx->principal));
     free(in_token);
 
+    /* A completed context whose acceptor the provider cannot name is refused
+     * like a failed accept: a server that binds contexts to acceptors must
+     * not be handed one with an empty or partial name. */
+    if (!rc && complete && thread->gss_provider->acceptor_name &&
+        thread->gss_provider->acceptor_name(thread->gss_provider_arg,
+                                            ctx->gss_ctx, ctx->acceptor,
+                                            sizeof(ctx->acceptor))) {
+        evpl_rpc2_debug("rpcsec_gss: provider could not name the acceptor");
+        rc = -1;
+    }
+
     if (rc) {
         evpl_rpc2_debug("rpcsec_gss: accept_sec_context failed");
         if (out_token) {
@@ -2924,8 +2938,8 @@ evpl_rpc2_gss_handle_init(
         ctx->expiry_ns   = lifetime_s == EVPL_RPC2_GSS_INDEFINITE ? 0 :
             evpl_rpc2_gss_now_ns() + (uint64_t) lifetime_s * 1000000000ull;
         gss_major = EVPL_GSS_S_COMPLETE;
-        evpl_rpc2_info("rpcsec_gss: context established for principal '%s'",
-                       ctx->principal);
+        evpl_rpc2_info("rpcsec_gss: context established for principal '%s' "
+                       "acceptor '%s'", ctx->principal, ctx->acceptor);
     } else {
         gss_major = EVPL_GSS_S_CONTINUE_NEEDED;
     }
@@ -3207,6 +3221,8 @@ evpl_rpc2_gss_handle_call(
     if (!unwrap_failed) {
         snprintf(request->gss_principal, sizeof(request->gss_principal), "%s",
                  ctx->principal);
+        snprintf(request->gss_acceptor, sizeof(request->gss_acceptor), "%s",
+                 ctx->acceptor);
         request->gss_authenticated = 1;
         request->gss_service       = cred.service;
         request->gss_handle        = handle;
@@ -3906,6 +3922,7 @@ evpl_rpc2_server_handle_request(
          * and service to the program layer. */
         cred.flavor        = EVPL_RPC2_AUTH_RPCSEC_GSS;
         cred.gss.principal = request->gss_principal;
+        cred.gss.acceptor  = request->gss_acceptor;
         cred.gss.service   = request->gss_service;
         cred.gss.gss_ctx   = NULL;
         cred_ptr           = &cred;

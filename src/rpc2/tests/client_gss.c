@@ -55,6 +55,9 @@ struct test_state {
     /* The principal the acceptor saw on the last call, so a driver holding
      * several identities can check that each call arrived as its own. */
     char                         last_principal[256];
+    /* The acceptor name the server saw on the last call: the service
+     * principal whose key accepted the context. */
+    char                         last_acceptor[256];
     int                          complete;
     int                          passed;
     /* -x: the service cannot be carried on this transport, so creating the
@@ -127,6 +130,8 @@ server_recv_greet(
         state->server_saw_gss = 1;
         snprintf(state->last_principal, sizeof(state->last_principal), "%s",
                  cred->gss.principal ? cred->gss.principal : "");
+        snprintf(state->last_acceptor, sizeof(state->last_acceptor), "%s",
+                 cred->gss.acceptor ? cred->gss.acceptor : "");
         evpl_test_info("server: call authenticated as '%s', service %u",
                        cred->gss.principal ? cred->gss.principal : "(none)",
                        cred->gss.service);
@@ -164,9 +169,38 @@ client_recv_reply(
 
     evpl_test_abort_if(reply->id != 100, "reply id %u", reply->id);
 
-    state->passed   = state->server_saw_gss;
+    state->passed = state->server_saw_gss &&
+        strcmp(state->last_acceptor, "libevpl/localhost@TEST.LIBEVPL") == 0;
+
+    if (state->server_saw_gss && !state->passed) {
+        evpl_test_error("server reported acceptor '%s', expected "
+                        "'libevpl/localhost@TEST.LIBEVPL'",
+                        state->last_acceptor);
+    }
     state->complete = 1;
 } /* client_recv_reply */
+
+/* As client_recv_reply, for the acceptor phase: the caller compares the
+ * acceptor itself, since it differs per case. */
+static void
+client_recv_reply_any(
+    struct evpl                 *evpl,
+    const struct evpl_rpc2_verf *verf,
+    struct Hello                *reply,
+    int                          status,
+    void                        *private_data)
+{
+    struct test_state *state = private_data;
+
+    (void) evpl;
+    (void) verf;
+    (void) reply;
+
+    if (status) {
+        evpl_test_error("client: call failed, status %d", status);
+    }
+    state->complete = 1;
+} /* client_recv_reply_any */
 
 /*
  * The second phase's completion.  What it reports is not interesting -- the
@@ -663,6 +697,141 @@ main(
             evpl_test_info("two identities, one connection: each call "
                            "attributed to its own principal");
         } else {
+            state.passed = 0;
+        }
+    }
+
+    /*
+     * Two service keys in one keytab, and a forged ticket.
+     *
+     * A server that holds several service keys must report, as the acceptor
+     * of a context, the principal whose key decrypted the ticket -- not the
+     * name the ticket carries in the clear, which its sender chose.  The
+     * forged ticket names the realm's own service and is encrypted with the
+     * second service's key: it must be refused, or reported as the second
+     * service.
+     *
+     * Every context is established before any call is made, and the calls go
+     * in reverse order, as in the phase above: a server that reported the
+     * acceptor of the most recently established context, rather than of the
+     * context the call names, would get the earlier cases wrong.
+     */
+    if (state.passed && !state.expect_refusal && !state.other) {
+        struct krb5_local_service   *svc_a = krb5_local_default_service(kl);
+        struct krb5_local_service   *svc_b;
+        struct {
+            const char                *who;
+            struct krb5_local_service *named;
+            struct krb5_local_service *key_of;
+            int                        may_refuse;
+        } cases[3];
+        struct krb5_local_identity  *ids[3] = { NULL, NULL, NULL };
+        struct evpl_rpc2_gss_client *gss[3] = { NULL, NULL, NULL };
+        int                          i, ok = 1;
+
+        svc_b = krb5_local_service_add(kl, "other/localhost");
+        evpl_test_abort_if(!svc_b, "could not add a second service key");
+        evpl_test_abort_if(krb5_local_accept_any(kl),
+                           "could not build a keytab-wide acceptor");
+
+        cases[0].who        = "u2000";
+        cases[0].named      = svc_a;
+        cases[0].key_of     = svc_a;
+        cases[0].may_refuse = 0;
+        cases[1].who        = "u2001";
+        cases[1].named      = svc_b;
+        cases[1].key_of     = svc_b;
+        cases[1].may_refuse = 0;
+        cases[2].who        = "u2002";
+        cases[2].named      = svc_a;
+        cases[2].key_of     = svc_b;
+        cases[2].may_refuse = 1;
+
+        for (i = 0; i < 3; i++) {
+            struct multi_wait w = { 0 };
+
+            evpl_test_info("%s: ticket names '%s', sealed with the key of '%s'",
+                           cases[i].who,
+                           krb5_local_service_name(cases[i].named),
+                           krb5_local_service_name(cases[i].key_of));
+
+            ids[i] = krb5_local_identity_create_for(kl, cases[i].who,
+                                                    cases[i].named,
+                                                    cases[i].key_of);
+            evpl_test_abort_if(!ids[i], "could not build identity %s",
+                               cases[i].who);
+
+            evpl_rpc2_gss_client_create(evpl, &prog.rpc2, state.conn,
+                                        krb5_local_initiator_provider(),
+                                        krb5_local_identity_arg(ids[i]),
+                                        state.service, "hello@localhost",
+                                        multi_ready, &w);
+
+            while (!w.done) {
+                evpl_continue(evpl);
+            }
+
+            if (!w.client) {
+                if (cases[i].may_refuse) {
+                    evpl_test_info("%s: forged ticket refused at establishment",
+                                   cases[i].who);
+                } else {
+                    evpl_test_error("context for %s never established",
+                                    cases[i].who);
+                    ok = 0;
+                }
+                continue;
+            }
+            gss[i] = w.client;
+        }
+
+        for (i = 2; i >= 0; i--) {
+            struct evpl_rpc2_cred cred;
+            struct Hello          request;
+            const char           *want = krb5_local_service_name(
+                cases[i].key_of);
+
+            if (!gss[i]) {
+                continue;
+            }
+
+            memset(&cred, 0, sizeof(cred));
+            cred.flavor      = EVPL_RPC2_AUTH_RPCSEC_GSS;
+            cred.gss.service = state.service;
+            cred.gss.client  = gss[i];
+
+            request.id = 50 + i;
+            xdr_set_str_static(&request, greeting, "acc", strlen("acc"));
+
+            state.complete         = 0;
+            state.last_acceptor[0] = '\0';
+
+            prog.send_call_GREET(&prog.rpc2, evpl, state.conn, &cred,
+                                 &request, 0, 0, NULL, 0, 0,
+                                 client_recv_reply_any, &state);
+
+            while (!state.complete) {
+                evpl_continue(evpl);
+            }
+
+            if (strcmp(state.last_acceptor, want)) {
+                evpl_test_error("%s: acceptor '%s', expected '%s'",
+                                cases[i].who, state.last_acceptor, want);
+                ok = 0;
+            } else {
+                evpl_test_info("%s: acceptor '%s'", cases[i].who,
+                               state.last_acceptor);
+            }
+        }
+
+        for (i = 0; i < 3; i++) {
+            if (gss[i]) {
+                evpl_rpc2_gss_client_destroy(evpl, gss[i]);
+            }
+            krb5_local_identity_destroy(ids[i]);
+        }
+
+        if (!ok) {
             state.passed = 0;
         }
     }

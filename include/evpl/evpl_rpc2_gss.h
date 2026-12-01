@@ -204,6 +204,28 @@ struct evpl_rpc2_gss_provider {
     void (*destroy)(
         void *provider_arg,
         void *gss_ctx);
+
+    /* Optional: the name of the accepting side of an established context.
+     *
+     * Called once, when accept() reports completion.  Fill `acceptor`
+     * (NUL-terminated) with the name the mechanism reports for the accepting
+     * side; for Kerberos that is the principal of the keytab entry whose key
+     * decrypted the ticket, which may differ from the name the ticket carries
+     * in the clear.  rpc2 keeps it on the context and hands it to the program
+     * in every request's credential, so a server that holds keys for several
+     * principals can tell which one a client authenticated to.  A provider
+     * that leaves this NULL gets an empty acceptor.  When the call fails the
+     * context is refused, as if accept() had failed: a provider that cannot
+     * report the whole name (it does not fit, or the mechanism will not say)
+     * must not leave the server with a context it cannot bind.
+     *
+     * Returns 0 on success, non-zero on failure.
+     */
+    int  (*acceptor_name)(
+        void   *provider_arg,
+        void   *gss_ctx,
+        char   *acceptor,
+        size_t  acceptor_sz);
 };
 
 /*
@@ -282,9 +304,9 @@ evpl_rpc2_gss_client_destroy(
  *
  *   - get_mic, verify_mic, verify_mic_iov, wrap and unwrap overlap every
  *     callback of other contexts;
- *   - accept and context_time run with rpc2's context table lock held, so
- *     they never overlap themselves or each other, but they do overlap the
- *     per-message calls and destroy of other contexts;
+ *   - accept, acceptor_name and context_time run with rpc2's context table
+ *     lock held, so they never overlap themselves or each other, but they
+ *     do overlap the per-message calls and destroy of other contexts;
  *   - destroy runs once, after the last provider call on the context has
  *     returned, on any rpc2 thread.  It overlaps every callback of other
  *     contexts, another destroy included.
