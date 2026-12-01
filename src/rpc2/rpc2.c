@@ -4241,6 +4241,31 @@ evpl_rpc2_recv_msg(
 } /* evpl_rpc2_recv_msg */
 
 
+SYMBOL_EXPORT void
+evpl_rpc2_conn_ref(struct evpl_rpc2_conn *conn)
+{
+    conn->server_requests++;
+} /* evpl_rpc2_conn_ref */
+
+SYMBOL_EXPORT void
+evpl_rpc2_conn_release(
+    struct evpl           *evpl,
+    struct evpl_rpc2_conn *conn)
+{
+    evpl_rpc2_abort_if(conn->server_requests <= 0,
+                       "evpl_rpc2_conn_release without a matching reference");
+
+    if (--conn->server_requests == 0 && conn->closed) {
+        evpl_free(conn);
+    }
+} /* evpl_rpc2_conn_release */
+
+SYMBOL_EXPORT int
+evpl_rpc2_conn_is_closed(struct evpl_rpc2_conn *conn)
+{
+    return conn->closed;
+} /* evpl_rpc2_conn_is_closed */
+
 static void
 evpl_rpc2_event(
     struct evpl        *evpl,
@@ -4262,6 +4287,13 @@ evpl_rpc2_event(
             }
             break;
         case EVPL_NOTIFY_DISCONNECTED:
+            /* Latch the connection closed before anything below can run a
+             * callback, so a send attempted from within one sees it, and hold a
+             * guard reference across the whole handler so a release made from a
+             * callback cannot free the connection under the code that still uses
+             * it here.  The guard is dropped at the end. */
+            rpc2_conn->closed = 1;
+            rpc2_conn->server_requests++;
             if (rpc2_conn->server_binding) {
                 rpc2_conn->server_binding->active_connections--;
             }
@@ -4296,10 +4328,10 @@ evpl_rpc2_event(
             evpl_rpc2_reasm_reset(evpl, rpc2_conn);
             /* Tear down any RPCSEC_GSS contexts established on this conn. */
             evpl_rpc2_gss_conn_cleanup(rpc2_conn->thread, rpc2_conn);
-            /* Calls still executing hold the connection; the last of them to
-             * end frees it (evpl_rpc2_request_free). */
-            rpc2_conn->closed = 1;
-            if (rpc2_conn->server_requests == 0) {
+            /* Calls still executing, and callers that took a reference, hold
+             * the connection; the last of them to end frees it
+             * (evpl_rpc2_request_free, evpl_rpc2_conn_release). */
+            if (--rpc2_conn->server_requests == 0) {
                 evpl_free(rpc2_conn);
             }
             break;
@@ -4884,6 +4916,18 @@ evpl_rpc2_call_full(
     request->proc              = procedure;
     request->callback          = callback;
     request->callback_arg      = private_data;
+
+    /* A call on a closed connection is dropped: its bind is going away (or has
+     * been recycled), so nothing is written to it.  Release the marshalled
+     * request and complete the caller with the connection-lost status. */
+    if (unlikely(conn->closed)) {
+        struct evpl_rpc2_verf lost_verf = { .data = NULL, .len = 0 };
+
+        evpl_iovecs_release_internal(evpl, req_iov, req_niov);
+        evpl_rpc2_client_handle_reply(request, &lost_verf, NULL, 0, 0,
+                                      EVPL_RPC2_REPLY_CONN_LOST);
+        return 0;
+    }
 
     HASH_ADD(hh, conn->pending_calls, xid, sizeof(request->xid), request);
 

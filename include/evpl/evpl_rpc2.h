@@ -122,9 +122,10 @@ struct evpl_rpc2_conn {
     uint64_t                         requests_done, inflight;
     uint32_t                         observed_program_mask;
 
-    /* Server requests received on this connection and not yet ended (replied
-     * to or discarded).  A server may still be executing calls when the peer
-     * goes away, and each of those requests keeps pointing here; so a
+    /* References on this connection: server requests received on it and not
+     * yet ended (replied to or discarded), plus references taken with
+     * evpl_rpc2_conn_ref().  A server may still be executing calls when the
+     * peer goes away, and each of those requests keeps pointing here; so a
      * connection that disconnects with any outstanding is only marked closed,
      * and is freed when the last of them ends.  Their replies are not sent. */
     int                              server_requests;
@@ -150,6 +151,31 @@ typedef void (*evpl_rpc2_notify_callback_t)(
     struct evpl_rpc2_conn   *conn,
     struct evpl_rpc2_notify *notify,
     void                    *private_data);
+
+/*
+ * Holding a connection beyond the request it arrived on.
+ *
+ * A caller that must still send on a connection after the server request that
+ * arrived on it has ended can take a reference.  The connection object is then
+ * kept (not freed) after its transport disconnects, until the last reference is
+ * released.  evpl_rpc2_conn_is_closed() reports whether the transport has
+ * disconnected, and is already true while the disconnect notification is being
+ * delivered; a caller drops a send instead of making it on a closed connection,
+ * and a call made on one is dropped here.  Release aborts on underflow.  All
+ * three run on the connection's owning rpc2 thread.
+ */
+EVPL_RPC2_API void
+evpl_rpc2_conn_ref(
+    struct evpl_rpc2_conn *conn);
+
+EVPL_RPC2_API void
+evpl_rpc2_conn_release(
+    struct evpl           *evpl,
+    struct evpl_rpc2_conn *conn);
+
+EVPL_RPC2_API int
+evpl_rpc2_conn_is_closed(
+    struct evpl_rpc2_conn *conn);
 
 EVPL_RPC2_API struct evpl_rpc2_thread *
 evpl_rpc2_thread_init(

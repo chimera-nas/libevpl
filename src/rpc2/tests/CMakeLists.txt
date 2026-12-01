@@ -173,6 +173,7 @@ unit_test_rpc2(server_discard hello_world.x server_discard.c)
 unit_test_rpc2(server_late_reply hello_world.x server_late_reply.c)
 unit_test_rpc2(server_request_end hello_world.x server_request_end.c)
 unit_test_rpc2(server_inspect hello_world.x server_inspect.c)
+unit_test_rpc2(conn_pin hello_world.x conn_pin.c)
 
 # The queue depth series is named by thread and shared by the contexts on it.
 unit_test(rpc2 queue_depth_names queue_depth_names.c)
@@ -203,6 +204,7 @@ unit_test_rpc2_instance(server_discard STREAM_SOCKET_TCP 8105)
 unit_test_rpc2_instance(server_late_reply STREAM_SOCKET_TCP 8108)
 unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
+unit_test_rpc2_instance(conn_pin STREAM_SOCKET_TCP 8112)
 
 # One instance per service: the credential and verifier are common to all
 # three, but what rides on top of them is not, so a failure should name which.
@@ -272,6 +274,7 @@ unit_test_rpc2_instance_named(hello_world STREAM_INPROC)
 unit_test_rpc2_instance_named(client_xid STREAM_INPROC)
 unit_test_rpc2_instance_named(server_discard STREAM_INPROC)
 unit_test_rpc2_instance_named(server_late_reply STREAM_INPROC)
+unit_test_rpc2_instance_named(conn_pin STREAM_INPROC)
 unit_test_rpc2_instance_named(server_request_end STREAM_INPROC)
 unit_test_rpc2_instance_named(server_inspect STREAM_INPROC)
 unit_test_rpc2_instance_named(builtin_bool STREAM_INPROC)
