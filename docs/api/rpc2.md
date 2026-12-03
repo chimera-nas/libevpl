@@ -25,7 +25,7 @@ ONC RPC (also known as Sun RPC or RPC2) is the foundation for NFS and other dist
 
 ## Threading
 
-An RPC2 thread belongs to the thread that called `evpl_rpc2_thread_init`, which must be the thread that runs the event loop. The connection and request APIs, such as `evpl_rpc2_call`, `evpl_rpc2_client_disconnect`, `evpl_rpc2_discard_request`, the private data and application tag accessors and the connection inspection calls, abort the process in every build if they are called from another thread. A consumer that needs to reach a connection from another thread must marshal the work onto the owner thread, for example with a doorbell or a deferral.
+An RPC2 thread belongs to the thread that called `evpl_rpc2_thread_init`, which must be the thread that runs the event loop. The connection and request APIs, such as `evpl_rpc2_call`, `evpl_rpc2_client_disconnect`, `evpl_rpc2_discard_request`, the private data and application tag accessors and the connection inspection calls, abort the process in every build if they are called from another thread. A consumer that needs to reach a connection from another thread must marshal the work onto the owner thread, for example with a doorbell. That includes sending a reply, or discarding a request, after an asynchronous step that completes on another thread.
 
 ## Types
 

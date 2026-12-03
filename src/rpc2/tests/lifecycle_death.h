@@ -35,7 +35,7 @@ lc_expect_abort(int ( *scenario )(void))
     if (child == 0) {
         /* The abort is expected; do not leave a core file behind. */
         setrlimit(RLIMIT_CORE, &no_core);
-        /* The test framework installs a SIGABRT handler that turns an abort
+        /* A library may have installed a SIGABRT handler that turns an abort
          * into a plain exit; restore the default so the parent sees the
          * child die of SIGABRT. */
         signal(SIGABRT, SIG_DFL);

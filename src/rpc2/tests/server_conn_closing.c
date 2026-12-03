@@ -8,15 +8,18 @@
  * not freed: the requests keep pointing at it until the last one ends.
  *
  * Phase 1, a forechannel (listener-side) connection.  Four requests are held;
- * the client disconnects; a second client then connects and holds a request of
+ * the connection is closed; a second client then connects and holds a request of
  * its own; the four are ended late, out of order, two by reply and two by
- * discard.  Asserted:
+ * discard, and the last to end is a reply.  The dead connection is closed from
+ * its server side, so that its server bind is the one the next accepted
+ * connection receives (the test checks it).  Asserted:
  *
  *   1. Each request ends exactly once (the request-end hook), and not before
  *      the test ends it, so the disconnect itself ends nothing.
- *   2. A reply on the CLOSING connection is dropped.  It must not reach the
- *      second client, whose own held request has the same xid as the first
- *      held request of the dead connection.
+ *   2. A reply on the CLOSING connection is dropped.  Its bind now belongs to
+ *      the second client's connection, so a leaked reply would reach that
+ *      client, whose own held request has the same xid as the first held
+ *      request of the dead connection.
  *   3. Run under AddressSanitizer: the CLOSING connection is still allocated
  *      while any request is outstanding (ending the last one reads it), and is
  *      freed after the last (LeakSanitizer).
@@ -61,8 +64,14 @@ main(
     struct lc_fixture      f;
     struct lc_state        state = { 0 };
     struct lc_call         calls[LC_MAX_HELD], on_new;
-    struct evpl_rpc2_conn *conn, *fresh, *server_conn;
-    int                    order[N_FORE] = { 2, 0, 3, 1 };
+    struct evpl_rpc2_conn *conn, *fresh, *server_conn, *server_dead;
+    struct evpl_rpc2_conn *server_fresh;
+    struct evpl_bind      *dead_bind;
+    /* The first call on the dead connection (slot 0) is answered by a reply
+     * and shares its xid with the second client's call; the last to end is a
+     * reply too. */
+    int                    order[N_FORE]   = { 2, 3, 0, 1 };
+    int                    discard[N_FORE] = { 1, 1, 0, 0 };
     int                    opt, rc, i;
 
     test_evpl_config();
@@ -88,26 +97,23 @@ main(
 
     /* ---- Phase 1: a forechannel connection ---- */
 
-    conn = lc_connect(&f, &state, proto, 0);
+    conn      = lc_connect_pair(&f, &state, proto, 0, &server_dead);
+    dead_bind = server_dead->bind;
 
     for (i = 0; i < N_FORE; i++) {
         lc_send_greet(f.evpl, &f.fore, conn, 10 + i, &calls[i]);
     }
-    while (state.nheld < N_FORE) {
-        evpl_continue(f.evpl);
-    }
+    lc_wait_until(&f, &state.nheld, N_FORE, 5000, "the four held calls");
 
-    evpl_rpc2_client_disconnect(f.thread, conn);
-    for (;;) {
-        int pending = state.server_disconnects < 1;
-
-        for (i = 0; i < N_FORE; i++) {
-            pending |= !calls[i].done;
-        }
-        if (!pending) {
-            break;
-        }
-        evpl_continue(f.evpl);
+    /* Close from the server side: its bind is released first, the client's
+     * last, so the next connection's server end gets the dead server bind. */
+    evpl_rpc2_client_disconnect(f.thread, server_dead);
+    lc_wait_until(&f, &state.server_disconnects, 1, 5000,
+                  "the server side disconnect");
+    lc_wait_until(&f, &state.client_disconnects, 1, 5000,
+                  "the client side disconnect");
+    for (i = 0; i < N_FORE; i++) {
+        lc_wait_until(&f, &calls[i].done, 1, 5000, "a client call to complete");
     }
 
     for (i = 0; i < N_FORE; i++) {
@@ -123,17 +129,28 @@ main(
 
     /* A second client connects and holds a request.  Its first call has the
      * same xid as the dead connection's first call. */
-    fresh = lc_connect(&f, &state, proto, 0);
+    fresh = lc_connect_pair(&f, &state, proto, 0, &server_fresh);
+
+    /* The test only means something if the dead connection's server bind was
+     * recycled as the server end of this one. */
+    evpl_test_abort_if(server_fresh->bind != dead_bind,
+                       "the dead connection's server bind was not reused by "
+                       "the second connection (%p vs %p)",
+                       (void *) dead_bind, (void *) server_fresh->bind);
+
+    /* Closing a CLOSING connection does nothing: its bind is the second
+     * connection's now, and closing it would drop that connection. */
+    evpl_rpc2_client_disconnect(f.thread, server_dead);
+
     lc_send_greet(f.evpl, &f.fore, fresh, 500, &on_new);
-    while (state.nheld < N_FORE + 1) {
-        evpl_continue(f.evpl);
-    }
+    lc_wait_until(&f, &state.nheld, N_FORE + 1, 5000,
+                  "the second client's held call");
 
     /* End the dead connection's requests late, out of order. */
     for (i = 0; i < N_FORE; i++) {
         int slot = order[i];
 
-        lc_release(f.evpl, &state, slot, i >= 2);
+        lc_release(f.evpl, &state, slot, discard[i]);
         evpl_test_abort_if(state.held[slot].ends != 1,
                            "request %d ended %d times after its release, "
                            "expected once", slot, state.held[slot].ends);
@@ -142,20 +159,22 @@ main(
     /* Let any stray reply reach the second client. */
     lc_settle(&f, 10);
     evpl_test_abort_if(on_new.done,
-                       "a late reply from the dead connection reached the "
-                       "second client (status %d, id %u)",
-                       on_new.status, on_new.reply_id);
+                       "a late reply from the dead connection leaked through "
+                       "its recycled bind to the second client (status %d, "
+                       "id %u)", on_new.status, on_new.reply_id);
 
     /* The second client is served normally. */
     lc_release(f.evpl, &state, N_FORE, 0);
-    while (!on_new.done) {
-        evpl_continue(f.evpl);
-    }
+    lc_wait_until(&f, &on_new.done, 1, 5000, "the second client's reply");
     evpl_test_abort_if(on_new.status != 0 || on_new.reply_id != 500,
                        "the second client got status %d id %u, expected 0 "
                        "and 500", on_new.status, on_new.reply_id);
 
     evpl_rpc2_client_disconnect(f.thread, fresh);
+    lc_wait_until(&f, &state.server_disconnects, 2, 5000,
+                  "the second connection's server side disconnect");
+    lc_wait_until(&f, &state.client_disconnects, 2, 5000,
+                  "the second connection's client side disconnect");
 
     /* ---- Phase 2: a client connection that carries a server program ---- */
 
@@ -172,17 +191,18 @@ main(
                        "client connection");
 
     evpl_rpc2_client_disconnect(f.thread, conn);
-    while (!calls[0].done || !calls[1].done || state.client_disconnects < 1) {
-        evpl_continue(f.evpl);
-    }
+    lc_wait_until(&f, &calls[0].done, 1, 5000, "backchannel call 0");
+    lc_wait_until(&f, &calls[1].done, 1, 5000, "backchannel call 1");
+    lc_wait_until(&f, &state.client_disconnects, 1, 5000,
+                  "the client side disconnect");
     evpl_test_abort_if(state.held[0].ends != 0 || state.held[1].ends != 0,
                        "the disconnect ended a held backchannel request");
 
-    lc_release(f.evpl, &state, 1, 0);
+    lc_release(f.evpl, &state, 1, 1);
     evpl_test_abort_if(state.held[1].ends != 1 || state.held[0].ends != 0,
                        "backchannel ends after the first release: %d %d",
                        state.held[0].ends, state.held[1].ends);
-    lc_release(f.evpl, &state, 0, 1);
+    lc_release(f.evpl, &state, 0, 0);
     evpl_test_abort_if(state.held[0].ends != 1 || state.held[1].ends != 1,
                        "backchannel ends after the second release: %d %d",
                        state.held[0].ends, state.held[1].ends);

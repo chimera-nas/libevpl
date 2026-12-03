@@ -4,14 +4,20 @@
 
 #include "core/os.h"
 /*
- * Every rpc2 API that touches a connection or a request aborts, in every
- * build, when it is called from a thread other than the connection's owner,
- * and the message names the API.  Each mode calls one API from a second
- * thread; ctest passes the test when the abort message appears
- * (PASS_REGULAR_EXPRESSION).  "no abort" means the call was accepted.  The
- * thirteen modes are the thirteen asserted APIs that a fixture without a GSS
+ * The rpc2 APIs that act on a connection or a request abort, in every build,
+ * when they are called from a thread other than the connection's owner, and
+ * the message names the API.  Each mode calls one API from a second thread;
+ * ctest passes the test when the abort message appears
+ * (PASS_REGULAR_EXPRESSION) and fails it on "FAIL:" or "no abort"
+ * (FAIL_REGULAR_EXPRESSION), which means the call was accepted.  The thirteen
+ * thread modes are the thirteen asserted APIs that a fixture without a GSS
  * initiator can reach; evpl_rpc2_gss_client_destroy needs an established
- * client context and is asserted without a mode here.
+ * client context and is asserted without a mode here.  evpl_rpc2_client_connect,
+ * evpl_rpc2_server_attach, evpl_rpc2_server_detach, evpl_rpc2_thread_destroy
+ * and the two address getters are owner-thread-only too, but unchecked.
+ *
+ * The two wrong_evpl modes run on the owner thread and pass a second evpl to
+ * a reply and to a discard: the other half of the check.
  *
  * The second thread passes the owner's evpl, so the comparison of evpl
  * pointers that discard used to make could not catch it: only a comparison of
@@ -116,13 +122,32 @@ other_thread(void *arg)
 static int
 run(void)
 {
-    pthread_t other;
+    pthread_t         other;
+    struct evpl      *second;
+    struct evpl_iovec dummy;
 
     lc_setup(&fixture, &state, proto, port, argv0);
 
     client_conn = lc_connect(&fixture, &state, proto, 0);
     lc_send_greet(fixture.evpl, &fixture.fore, client_conn, 1, &held_call);
     lc_wait_until(&fixture, &state.nheld, 1, 5000, "the held call");
+
+    if (!strncmp(mode, "wrong_evpl_", 11)) {
+        /* Right thread, wrong evpl. */
+        second = evpl_create(NULL);
+        memset(&dummy, 0, sizeof(dummy));
+        if (!strcmp(mode, "wrong_evpl_send_reply")) {
+            evpl_rpc2_send_reply_dispatch(second, state.held[0].encoding,
+                                          NULL, &dummy, 0, 0);
+        } else if (!strcmp(mode, "wrong_evpl_discard")) {
+            evpl_rpc2_discard_request(second, state.held[0].encoding);
+        } else {
+            fprintf(stderr, "unknown mode '%s'\n", mode);
+            exit(2);
+        }
+        fprintf(stderr, "no abort\n");
+        return 0;
+    }
 
     pthread_create(&other, NULL, other_thread, NULL);
     pthread_join(other, NULL);

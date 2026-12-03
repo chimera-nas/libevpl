@@ -232,45 +232,6 @@ lc_setup(
     lc_setup_metrics(f, state, proto, port, argv0, NULL, 0);
 } /* lc_setup */
 
-/* Connect a client; *server_side is the accepted connection for it. */
-static inline struct evpl_rpc2_conn *
-lc_connect_pair(
-    struct lc_fixture      *f,
-    struct lc_state        *state,
-    enum evpl_protocol_id   proto,
-    int                     with_back,
-    struct evpl_rpc2_conn **server_side)
-{
-    struct evpl_rpc2_conn *conn;
-    int                    want = state->naccepted + 1;
-
-    conn = evpl_rpc2_client_connect(f->thread, proto, f->endpoint,
-                                    with_back ? f->back_programs : NULL,
-                                    with_back ? 1 : 0,
-                                    with_back ? state : NULL);
-    evpl_test_abort_if(!conn, "Failed to create RPC2 client");
-
-    while (state->naccepted < want) {
-        evpl_continue(f->evpl);
-    }
-
-    if (server_side) {
-        *server_side = state->accepted[want - 1];
-    }
-
-    return conn;
-} /* lc_connect_pair */
-
-static inline struct evpl_rpc2_conn *
-lc_connect(
-    struct lc_fixture    *f,
-    struct lc_state      *state,
-    enum evpl_protocol_id proto,
-    int                   with_back)
-{
-    return lc_connect_pair(f, state, proto, with_back, NULL);
-} /* lc_connect */
-
 static inline void
 lc_tick_cb(
     struct evpl       *evpl,
@@ -322,6 +283,44 @@ lc_wait_until(
     }
     evpl_remove_timer(f->evpl, &f->tick);
 } /* lc_wait_until */
+
+/* Connect a client; *server_side is the accepted connection for it. */
+static inline struct evpl_rpc2_conn *
+lc_connect_pair(
+    struct lc_fixture      *f,
+    struct lc_state        *state,
+    enum evpl_protocol_id   proto,
+    int                     with_back,
+    struct evpl_rpc2_conn **server_side)
+{
+    struct evpl_rpc2_conn *conn;
+    int                    want = state->naccepted + 1;
+
+    conn = evpl_rpc2_client_connect(f->thread, proto, f->endpoint,
+                                    with_back ? f->back_programs : NULL,
+                                    with_back ? 1 : 0,
+                                    with_back ? state : NULL);
+    evpl_test_abort_if(!conn, "Failed to create RPC2 client");
+
+    lc_wait_until(f, &state->naccepted, want, 5000,
+                  "the server to accept the connection");
+
+    if (server_side) {
+        *server_side = state->accepted[want - 1];
+    }
+
+    return conn;
+} /* lc_connect_pair */
+
+static inline struct evpl_rpc2_conn *
+lc_connect(
+    struct lc_fixture    *f,
+    struct lc_state      *state,
+    enum evpl_protocol_id proto,
+    int                   with_back)
+{
+    return lc_connect_pair(f, state, proto, with_back, NULL);
+} /* lc_connect */
 
 /* End held request `slot`: by a reply, or by discarding it. */
 static inline void

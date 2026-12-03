@@ -319,7 +319,23 @@ foreach(mode_api send_reply:evpl_rpc2_send_reply
                                        conn_owner_assert -m ${mode})
     foreach(mech ${EVPL_MECHANISMS})
         set_tests_properties(libevpl/rpc2/conn_owner_${mode}_STREAM_INPROC_${mech}
-            PROPERTIES PASS_REGULAR_EXPRESSION "${api} called off the owner thread")
+            PROPERTIES PASS_REGULAR_EXPRESSION "${api} called off the owner thread"
+                       FAIL_REGULAR_EXPRESSION "FAIL:|no abort")
+    endforeach()
+endforeach()
+
+foreach(mode_api wrong_evpl_send_reply:evpl_rpc2_send_reply
+                 wrong_evpl_discard:evpl_rpc2_discard_request)
+    string(REPLACE ":" ";" _parts ${mode_api})
+    list(GET _parts 0 mode)
+    list(GET _parts 1 api)
+    unit_test_rpc2_instance_named_args(conn_owner_${mode} STREAM_INPROC
+                                       conn_owner_assert -m ${mode})
+    foreach(mech ${EVPL_MECHANISMS})
+        set_tests_properties(libevpl/rpc2/conn_owner_${mode}_STREAM_INPROC_${mech}
+            PROPERTIES PASS_REGULAR_EXPRESSION
+                       "${api} called with an evpl that does not own the connection"
+                       FAIL_REGULAR_EXPRESSION "FAIL:|no abort")
     endforeach()
 endforeach()
 endif()

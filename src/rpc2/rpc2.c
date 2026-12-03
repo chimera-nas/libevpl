@@ -218,10 +218,15 @@ struct evpl_rpc2_thread {
 
     /* The thread that created this rpc2 thread and runs its event loop.
      * Nothing about a connection or a request is atomic or locked, so every
-     * connection and request on this thread belongs to that one thread, and
-     * every API that touches one asserts it is called there
-     * (evpl_rpc2_assert_owner).  owner_spdk is set instead of owner_thread
-     * when the loop runs as an SPDK thread. */
+     * connection and request on this thread belongs to that one thread.  The
+     * APIs that act on a connection or a request assert they are called there
+     * (evpl_rpc2_assert_owner).  evpl_rpc2_client_connect,
+     * evpl_rpc2_server_attach, evpl_rpc2_server_detach,
+     * evpl_rpc2_thread_destroy and the two address getters touch the same
+     * state and are owner-thread-only too, but are not checked.  Init records
+     * both owner_thread and the current SPDK thread (NULL when the loop is not
+     * an SPDK thread); the comparison uses the SPDK thread when there is one
+     * and the pthread otherwise. */
     evpl_thread_id_t                     owner_thread;
     void                                *owner_spdk;
     struct prometheus_gauge_series      *m_inflight_series[EVPL_RPC2_NUM_ROLES];
@@ -263,13 +268,23 @@ evpl_rpc2_assert_owner(
     const struct evpl             *evpl,
     const char                    *api)
 {
-    if (unlikely((evpl && evpl != thread->evpl) ||
-                 !evpl_rpc2_on_owner_thread(thread))) {
+    if (unlikely(!evpl_rpc2_on_owner_thread(thread))) {
+        if (thread->owner_spdk) {
+            evpl_rpc2_abort("%s called off the owner thread "
+                            "(owner spdk thread %p, caller spdk thread %p)",
+                            api, thread->owner_spdk,
+                            evpl_current_spdk_thread());
+        }
         evpl_rpc2_abort("%s called off the owner thread "
                         "(owner %lu, caller %lu)",
                         api,
                         (unsigned long) (uintptr_t) thread->owner_thread,
                         (unsigned long) (uintptr_t) evpl_current_thread());
+    }
+
+    if (unlikely(evpl && evpl != thread->evpl)) {
+        evpl_rpc2_abort("%s called with an evpl that does not own the "
+                        "connection", api);
     }
 } /* evpl_rpc2_assert_owner */
 
@@ -999,9 +1014,9 @@ evpl_rpc2_send_reply(
          * evpl_finish. */
         if (unlikely(request->conn->state != EVPL_RPC2_CONN_OPEN ||
                      evpl_bind_is_closing(request->bind))) {
-            evpl_rpc2_debug("rpc2 dropped the reply to xid %u: connection %s",
+            evpl_rpc2_debug("rpc2 dropped the reply to xid %u: %s",
                             request->xid,
-                            request->conn->state != EVPL_RPC2_CONN_OPEN ? "closed" : "closing");
+                            request->conn->state != EVPL_RPC2_CONN_OPEN ? "connection CLOSING" : "bind closing");
             evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
             evpl_rpc2_request_free(request->thread, request);
             return 0;
@@ -1060,9 +1075,9 @@ evpl_rpc2_send_reply(
     /* As above: the peer is gone or the bind is closing. */
     if (unlikely(request->conn->state != EVPL_RPC2_CONN_OPEN ||
                  evpl_bind_is_closing(request->bind))) {
-        evpl_rpc2_debug("rpc2 dropped the reply to xid %u: connection %s",
+        evpl_rpc2_debug("rpc2 dropped the reply to xid %u: %s",
                         request->xid,
-                        request->conn->state != EVPL_RPC2_CONN_OPEN ? "closed" : "closing");
+                        request->conn->state != EVPL_RPC2_CONN_OPEN ? "connection CLOSING" : "bind closing");
         evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
         evpl_rpc2_request_free(request->thread, request);
         return 0;
@@ -1475,10 +1490,12 @@ struct evpl_rpc2_gss_client {
 
     /* The rpc2 thread that owns the connection this context was created on,
      * recorded at create and never cleared.  Destroy asserts the caller is on
-     * its owner thread through this pointer, not through conn, which may
-     * already have been freed.  The pointer is only compared, never
-     * dereferenced after the thread's lifetime, and the context must be
-     * destroyed before the thread is. */
+     * its owner thread through this pointer, not through conn.  The assert
+     * reads the thread's evpl and owner fields, so the context must be
+     * destroyed before the thread is.  Destroy still walks conn->pending_calls
+     * and, for an established context, sends through conn, so it does not
+     * survive a connection that has already been freed; that remains a known
+     * limit. */
     const struct evpl_rpc2_thread       *thread;
 
     /* Live only while the handshake is in flight. */
@@ -3353,7 +3370,11 @@ evpl_rpc2_read_segment_callback(
          * to the connection: on a real RC queue pair it is already in error
          * and the answer is never delivered, so only send it on a connection
          * that is not on its way out.  The connection state is tested first
-         * so the bind is never touched once the connection has gone. */
+         * so the bind is never touched once the connection has gone.  It cannot
+         * be CLOSING here: the request counted in reads_waiting until
+         * just above, and the disconnect handler aborts while that count is
+         * non-zero, so the disconnect has not been processed yet.  The test
+         * is kept so this path never reads a bind that has been released. */
         if (request->conn->state == EVPL_RPC2_CONN_OPEN &&
             !evpl_bind_is_closing(request->bind)) {
             evpl_rpc2_debug("rpc2 could not read the call chunk of xid %u "
@@ -4362,7 +4383,12 @@ evpl_rpc2_event(
             evpl_rpc2_gss_conn_cleanup(rpc2_conn->thread, rpc2_conn);
             /* Calls still executing hold the connection, which is then
              * CLOSING; the last of them to end frees it
-             * (evpl_rpc2_request_free). */
+             * (evpl_rpc2_request_free).  The state stays OPEN through the
+             * notify callback above and changes only here, after it has
+             * returned: a request the handler ends inside the callback only
+             * decrements server_requests, and must not free a connection the
+             * handler is still using.  From CLOSING on, the bind is back on
+             * the free list, so every state test comes before any bind test. */
             if (rpc2_conn->server_requests == 0) {
                 evpl_free(rpc2_conn);
             } else {
@@ -4779,9 +4805,17 @@ evpl_rpc2_client_disconnect(
     struct evpl_rpc2_thread *thread,
     struct evpl_rpc2_conn   *conn)
 {
-    evpl_rpc2_assert_owner(conn->thread, NULL, "evpl_rpc2_client_disconnect");
+    evpl_rpc2_assert_owner(conn->thread, thread->evpl,
+                           "evpl_rpc2_client_disconnect");
+
+    /* A CLOSING connection's bind is already released and may belong to
+     * another connection by now, so there is nothing to close. */
+    if (conn->state != EVPL_RPC2_CONN_OPEN) {
+        return;
+    }
+
     evpl_close(thread->evpl, conn->bind);
-} /* evpl_rpc2_client_destroy */
+} /* evpl_rpc2_client_disconnect */
 
 static int
 evpl_rpc2_call_full(

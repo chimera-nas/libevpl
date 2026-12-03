@@ -99,11 +99,18 @@ struct evpl_rpc2_notify {
 /*
  * Lifecycle of an rpc2 connection, all of it on the thread that owns it.
  *
- * OPEN: the transport is up.  When it goes down the connection is freed at
- * once if no server request is outstanding, otherwise it becomes CLOSING.
+ * OPEN: from the moment a server accepts the connection, or
+ * evpl_rpc2_client_connect creates it (before its transport is up).  When the
+ * transport goes down, the connection stays OPEN for the whole
+ * EVPL_RPC2_NOTIFY_DISCONNECTED callback, so a request ended inside the
+ * callback only counts down.  After the callback returns the connection is
+ * freed at once if no server request is outstanding, otherwise it becomes
+ * CLOSING.
  * CLOSING: the transport is gone, but server requests received on it have not
  * ended, and each still points here.  A reply sent now is dropped and its
- * request ends; the last request to end frees the connection.
+ * request ends; the last request to end frees the connection.  Once CLOSING,
+ * the connection's bind is gone, and may already belong to another
+ * connection, so any code that looks at both tests the state before the bind.
  *
  * Freed is not a state: it is the connection's memory being released, so no
  * state value is ever read from a freed connection.  A server connection and
@@ -185,8 +192,11 @@ typedef void (*evpl_rpc2_notify_callback_t)(
  * evpl_rpc2_discard_request and a reply sent through the program's reply
  * dispatch must all be called on the owner thread.
  * A call from another thread aborts the process in every build, and the
- * message names the API.  The two address getters only read fields that do not
- * change after connect and may be called from any thread.
+ * message names the API.  evpl_rpc2_client_connect, evpl_rpc2_server_attach,
+ * evpl_rpc2_server_detach and evpl_rpc2_thread_destroy are owner-thread-only
+ * as well, but are not checked.  The two address getters are owner-thread-only
+ * and valid only while the connection is OPEN: they read the connection's bind,
+ * which a CLOSING connection no longer has.
  */
 EVPL_RPC2_API struct evpl_rpc2_thread *
 evpl_rpc2_thread_init(
