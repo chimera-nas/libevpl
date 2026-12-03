@@ -253,8 +253,9 @@ evpl_rpc2_thread_init(
  * drain_deadline_ms bounds the whole drain.  If any connection or request is
  * still held when it expires, the process aborts; the error log names the
  * thread and lists up to four held requests with their xid, program, version,
- * procedure and age.  A deadline of zero requires that the drain finish in the
- * first pass of the event loop.  When the deadline is longer than
+ * procedure and age.  The deadline timer runs before the loop processes any
+ * close, so a deadline of zero aborts if the thread holds any connection when
+ * destroy is called.  When the deadline is longer than
  * EVPL_RPC2_DRAIN_WARN_MS, the same report is logged at error level that long
  * into a drain that is still running; with no deadline it repeats every minute.
  * A drain that finishes sooner logs nothing.

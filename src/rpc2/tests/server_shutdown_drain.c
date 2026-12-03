@@ -21,14 +21,15 @@
  *             100 ms deadline and aborts with a message naming the thread and
  *             listing the held requests.  No warning is logged first: the
  *             deadline is under five seconds.  A death test.
- *   zero_held Like deadline with a deadline of 0: the first pass of the loop
- *             finds the requests still held and aborts.  A death test.
+ *   zero_held Like deadline with a deadline of 0: the timer runs before any
+ *             close is processed, so it finds the held requests and aborts.
+ *             A death test.
  *   zero_idle Deadline 0 with nothing held and no connection: destroy returns
  *             at once and nothing aborts.
- *   idle_conn A connection with no request in flight survives the first pass
- *             of the drain's loop, and the deadline, 0, passes while it is
- *             still there.  The abort must name the connection, not a count of
- *             requests.  A death test.
+ *   idle_conn A connection with no request in flight is still on the thread
+ *             when a deadline of 0 fires, because the timer runs before the
+ *             close is processed.  The abort must name the connection, not a
+ *             count of requests.  A death test.
  *   connect_in_drain
  *             A timer inside the drain opens a client connection.  Thread
  *             destroy aborts instead of waiting on a connection nothing closes.

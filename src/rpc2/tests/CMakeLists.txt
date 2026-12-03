@@ -390,9 +390,9 @@ endmacro()
 shutdown_drain_death(deadline
     "rpc2 thread [0-9]+ drain: connections or requests still held after 100 ms")
 shutdown_drain_death(zero_held
-    "rpc2 thread [0-9]+ drain: connections or requests still held after 0 ms")
+    "rpc2 thread [0-9]+ drain: deadline passed: [1-9][0-9]* server requests in flight")
 shutdown_drain_death(idle_conn
-    "rpc2 thread [0-9]+ drain: connections or requests still held after 0 ms")
+    "rpc2 thread [0-9]+ drain: deadline passed: 0 server requests in flight, [1-9][0-9]* open connections")
 shutdown_drain_death(connect_in_drain
     "evpl_rpc2_client_connect on rpc2 thread [0-9]+ while it is being destroyed")
 shutdown_drain_death(attached

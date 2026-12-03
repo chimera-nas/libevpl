@@ -4574,8 +4574,8 @@ evpl_rpc2_drain_wake(
  * thread still holds, and the deadline, which aborts with the same account if
  * the loop is still running when it fires.  The loop leaves only when
  * `conns` and `closing` are both empty, so a deadline that fires while the
- * loop runs finds something left, except when the last connection went in the
- * same pass, which the check at expiry allows for.  Both timers are on the
+ * loop runs finds something left: the loop tests both lists before every pass
+ * and runs timers before it processes any close.  Both timers are on the
  * thread's own event loop, so on a virtual clock they fire when the test moves
  * time. */
 
