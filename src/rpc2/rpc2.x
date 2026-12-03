@@ -75,7 +75,12 @@ enum auth_stat {
      * failed locally
      */
     AUTH_INVALIDRESP  = 6,  /* bogus response verifier          */
-    AUTH_FAILED       = 7   /* reason unknown                   */
+    AUTH_FAILED       = 7,  /* reason unknown                   */
+    /*
+     * RPCSEC_GSS errors (RFC 2203 section 5.3.3.3)
+     */
+    RPCSEC_GSS_CREDPROBLEM = 13, /* no credentials for user          */
+    RPCSEC_GSS_CTXPROBLEM  = 14  /* problem with context             */
 };
 
 struct call_body {

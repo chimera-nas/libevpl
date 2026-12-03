@@ -81,6 +81,10 @@ struct test_state {
      * how many messages that connection has received. */
     struct evpl_rpc2_server     *rdma_server;
     uint64_t                     rdma_rx_msgs;
+    int                          status;
+    /* When set, the server revokes this acceptor's contexts while it handles
+     * the call, before it sends the reply. */
+    const char                  *revoke_in_call;
 };
 
 /* The ids of the call that must not be sent and of the unauthenticated call
@@ -143,6 +147,11 @@ server_recv_greet(
                         cred ? cred->flavor : 0);
     }
 
+    if (state->revoke_in_call) {
+        evpl_rpc2_gss_revoke_acceptor(state->revoke_in_call);
+        state->revoke_in_call = NULL;
+    }
+
     reply.id = 100;
     xdr_set_str_static(&reply, greeting, "sealed hello", strlen("sealed hello"));
 
@@ -201,6 +210,25 @@ client_recv_reply_any(
     }
     state->complete = 1;
 } /* client_recv_reply_any */
+
+/* As client_recv_reply_any, keeping the call's status. */
+static void
+client_recv_reply_status(
+    struct evpl                 *evpl,
+    const struct evpl_rpc2_verf *verf,
+    struct Hello                *reply,
+    int                          status,
+    void                        *private_data)
+{
+    struct test_state *state = private_data;
+
+    (void) evpl;
+    (void) verf;
+    (void) reply;
+
+    state->status   = status;
+    state->complete = 1;
+} /* client_recv_reply_status */
 
 /*
  * The second phase's completion.  What it reports is not interesting -- the
@@ -498,17 +526,18 @@ main(
     int    argc,
     char **argv)
 {
-    struct evpl              *evpl;
-    struct evpl_rpc2_thread  *thread;
-    struct evpl_rpc2_server  *server;
-    struct evpl_endpoint     *endpoint;
-    struct HELLO_V1           prog;
-    struct evpl_rpc2_program *programs[1];
-    struct test_state         state = { 0 };
-    struct other_side         other = { 0 };
-    struct krb5_local        *kl;
-    const char               *why = NULL;
-    int                       opt;
+    struct evpl               *evpl;
+    struct evpl_rpc2_thread   *thread;
+    struct evpl_rpc2_server   *server;
+    struct evpl_endpoint      *endpoint;
+    struct HELLO_V1            prog;
+    struct evpl_rpc2_program  *programs[1];
+    struct test_state          state = { 0 };
+    struct other_side          other = { 0 };
+    struct krb5_local         *kl;
+    struct krb5_local_service *svc_other = NULL;
+    const char                *why       = NULL;
+    int                        opt;
 
     state.service = EVPL_RPC2_GSS_SVC_NONE;
 
@@ -729,7 +758,8 @@ main(
         struct evpl_rpc2_gss_client *gss[3] = { NULL, NULL, NULL };
         int                          i, ok = 1;
 
-        svc_b = krb5_local_service_add(kl, "other/localhost");
+        svc_b     = krb5_local_service_add(kl, "other/localhost");
+        svc_other = svc_b;
         evpl_test_abort_if(!svc_b, "could not add a second service key");
         evpl_test_abort_if(krb5_local_accept_any(kl),
                            "could not build a keytab-wide acceptor");
@@ -834,6 +864,207 @@ main(
         if (!ok) {
             state.passed = 0;
         }
+    }
+
+    /*
+     * Revoking one acceptor's contexts.
+     *
+     * Two contexts on one connection, one accepted by each service key.
+     * Revoking the second service's acceptor must end its context alone: a
+     * call under it is refused, a call under the first still answers, and a
+     * fresh context for the second service can be established again.
+     */
+    if (state.passed && !state.expect_refusal && !state.other) {
+        struct krb5_local_service   *svc_a = krb5_local_default_service(kl);
+        struct krb5_local_service   *svc_b = svc_other;
+        struct krb5_local_identity  *ids[3];
+        struct evpl_rpc2_gss_client *gss[3];
+        const char                  *who[3] = { "u3000", "u3001", "u3002" };
+        int                          status[3];
+        int                          i, revoked, ok = 1;
+
+        evpl_test_abort_if(!svc_b, "second service key missing");
+
+        for (i = 0; i < 2; i++) {
+            struct multi_wait w = { 0 };
+
+            ids[i] = krb5_local_identity_create_for(kl, who[i],
+                                                    i ? svc_b : svc_a,
+                                                    i ? svc_b : svc_a);
+            evpl_test_abort_if(!ids[i], "could not build identity %s", who[i]);
+            evpl_rpc2_gss_client_create(evpl, &prog.rpc2, state.conn,
+                                        krb5_local_initiator_provider(),
+                                        krb5_local_identity_arg(ids[i]),
+                                        state.service, "hello@localhost",
+                                        multi_ready, &w);
+            while (!w.done) {
+                evpl_continue(evpl);
+            }
+            evpl_test_abort_if(!w.client, "context for %s never established",
+                               who[i]);
+            gss[i] = w.client;
+        }
+
+        revoked = evpl_rpc2_gss_revoke_acceptor(
+            krb5_local_service_name(svc_b));
+        /* At least u3001's: earlier phases may leave contexts of the same
+         * acceptor whose DESTROY the server has not processed yet. */
+        if (revoked < 1) {
+            evpl_test_error("revoke of '%s' destroyed %d contexts, expected 1 or more",
+                            krb5_local_service_name(svc_b), revoked);
+            ok = 0;
+        }
+        if (evpl_rpc2_gss_revoke_acceptor("nobody/localhost@TEST.LIBEVPL")) {
+            evpl_test_error("revoke of an unknown acceptor destroyed contexts");
+            ok = 0;
+        }
+
+        for (i = 0; i < 2; i++) {
+            struct evpl_rpc2_cred cred;
+            struct Hello          request;
+
+            memset(&cred, 0, sizeof(cred));
+            cred.flavor      = EVPL_RPC2_AUTH_RPCSEC_GSS;
+            cred.gss.service = state.service;
+            cred.gss.client  = gss[i];
+            request.id       = 70 + i;
+            xdr_set_str_static(&request, greeting, "rv", strlen("rv"));
+
+            state.complete = 0;
+            state.status   = 0;
+            prog.send_call_GREET(&prog.rpc2, evpl, state.conn, &cred,
+                                 &request, 0, 0, NULL, 0, 0,
+                                 client_recv_reply_status, &state);
+            while (!state.complete) {
+                evpl_continue(evpl);
+            }
+            status[i] = state.status;
+        }
+
+        if (status[0]) {
+            evpl_test_error("call under the kept acceptor failed: %d",
+                            status[0]);
+            ok = 0;
+        }
+        if (!status[1]) {
+            evpl_test_error("call under the revoked acceptor was answered");
+            ok = 0;
+        }
+
+        /* A new context for the revoked service still works: the revoke ends
+         * contexts, it does not remove keys. */
+        {
+            struct multi_wait w = { 0 };
+
+            ids[2] = krb5_local_identity_create_for(kl, who[2], svc_b, svc_b);
+            evpl_test_abort_if(!ids[2], "could not build identity %s", who[2]);
+            evpl_rpc2_gss_client_create(evpl, &prog.rpc2, state.conn,
+                                        krb5_local_initiator_provider(),
+                                        krb5_local_identity_arg(ids[2]),
+                                        state.service, "hello@localhost",
+                                        multi_ready, &w);
+            while (!w.done) {
+                evpl_continue(evpl);
+            }
+            if (!w.client) {
+                evpl_test_error("no new context after the revoke");
+                ok = 0;
+            }
+            gss[2] = w.client;
+        }
+
+        for (i = 0; i < 3; i++) {
+            if (gss[i]) {
+                evpl_rpc2_gss_client_destroy(evpl, gss[i]);
+            }
+            krb5_local_identity_destroy(ids[i]);
+        }
+
+        if (ok) {
+            evpl_test_info("revoke of one acceptor ended its context only");
+        } else {
+            state.passed = 0;
+        }
+    }
+
+    /*
+     * Revoking an acceptor while one of its calls executes.
+     *
+     * The server revokes the context between the call and its reply.  Under
+     * integrity or privacy there is then no key to protect the results with,
+     * and they must not go out unprotected: the reply is dropped and counted,
+     * as for a context reaped while its call ran, and the client is left to
+     * retransmit and get RPCSEC_GSS_CTXPROBLEM.  Under the none service the
+     * results need no key, so the reply is delivered.
+     */
+    if (state.passed && !state.expect_refusal && !state.other) {
+        struct krb5_local_service   *svc_b = svc_other;
+        struct krb5_local_identity  *id;
+        struct evpl_rpc2_gss_client *gss;
+        struct multi_wait            w = { 0 };
+        struct evpl_rpc2_cred        cred;
+        struct Hello                 request;
+        struct evpl_rpc2_gss_stats   s0, s1;
+        int                          dropped;
+
+        id = krb5_local_identity_create_for(kl, "u3003", svc_b, svc_b);
+        evpl_test_abort_if(!id, "could not build identity u3003");
+        evpl_rpc2_gss_client_create(evpl, &prog.rpc2, state.conn,
+                                    krb5_local_initiator_provider(),
+                                    krb5_local_identity_arg(id),
+                                    state.service, "hello@localhost",
+                                    multi_ready, &w);
+        while (!w.done) {
+            evpl_continue(evpl);
+        }
+        evpl_test_abort_if(!w.client, "context for u3003 never established");
+        gss = w.client;
+
+        memset(&cred, 0, sizeof(cred));
+        cred.flavor      = EVPL_RPC2_AUTH_RPCSEC_GSS;
+        cred.gss.service = state.service;
+        cred.gss.client  = gss;
+        request.id       = 80;
+        xdr_set_str_static(&request, greeting, "rc", strlen("rc"));
+
+        evpl_rpc2_gss_get_stats(&s0);
+        state.revoke_in_call = krb5_local_service_name(svc_b);
+        state.complete       = 0;
+        state.status         = 0;
+        prog.send_call_GREET(&prog.rpc2, evpl, state.conn, &cred,
+                             &request, 0, 0, NULL, 0, 0,
+                             client_recv_reply_status, &state);
+        /* Either the reply arrives or the server drops it; the server runs on
+         * this thread, so the drop is counted before control returns here. */
+        do {
+            evpl_continue(evpl);
+            evpl_rpc2_gss_get_stats(&s1);
+            dropped = s1.replies_dropped != s0.replies_dropped;
+        } while (!state.complete && !dropped);
+
+        if (state.service == EVPL_RPC2_GSS_SVC_NONE) {
+            if (!state.complete || state.status != 0) {
+                evpl_test_error("call revoked in flight under the none service "
+                                "completed=%d status %d, expected a reply",
+                                state.complete, state.status);
+                state.passed = 0;
+            } else {
+                evpl_test_info("call revoked in flight answered (none service)");
+            }
+        } else if (state.complete || s1.replies_dropped != s0.replies_dropped + 1) {
+            evpl_test_error("call revoked in flight: completed=%d status %d, "
+                            "dropped %llu -> %llu; expected the reply dropped",
+                            state.complete, state.status,
+                            (unsigned long long) s0.replies_dropped,
+                            (unsigned long long) s1.replies_dropped);
+            state.passed = 0;
+        } else {
+            evpl_test_info("call revoked in flight: reply dropped, not sent "
+                           "unprotected");
+        }
+
+        evpl_rpc2_gss_client_destroy(evpl, gss);
+        krb5_local_identity_destroy(id);
     }
 
     /*
