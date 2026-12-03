@@ -3364,17 +3364,17 @@ evpl_rpc2_read_segment_callback(
 
     if (request->pending_reads == 0 && unlikely(request->read_status)) {
         /* Every read is back, so nothing still refers to this request.  The
-         * call's arguments are incomplete and it is not executed; RFC 8166
-         * sec 4.5.3: answer ERR_CHUNK, "no RPC-level reply is possible for
-         * that XID".  The same section notes such errors are typically fatal
-         * to the connection: on a real RC queue pair it is already in error
-         * and the answer is never delivered, so only send it on a connection
-         * that is not on its way out.  The connection state is tested first
-         * so the bind is never touched once the connection has gone.  It cannot
-         * be CLOSING here: the request counted in reads_waiting until
-         * just above, and the disconnect handler aborts while that count is
-         * non-zero, so the disconnect has not been processed yet.  The test
-         * is kept so this path never reads a bind that has been released. */
+        * call's arguments are incomplete and it is not executed; RFC 8166
+        * sec 4.5.3: answer ERR_CHUNK, "no RPC-level reply is possible for
+        * that XID".  The same section notes such errors are typically fatal
+        * to the connection: on a real RC queue pair it is already in error
+        * and the answer is never delivered, so only send it on a connection
+        * that is not on its way out.  The connection state is tested first
+        * so the bind is never touched once the connection has gone.  It cannot
+        * be CLOSING here: the request counted in reads_waiting until
+        * just above, and the disconnect handler aborts while that count is
+        * non-zero, so the disconnect has not been processed yet.  The test
+        * is kept so this path never reads a bind that has been released. */
         if (request->conn->state == EVPL_RPC2_CONN_OPEN &&
             !evpl_bind_is_closing(request->bind)) {
             evpl_rpc2_debug("rpc2 could not read the call chunk of xid %u "
