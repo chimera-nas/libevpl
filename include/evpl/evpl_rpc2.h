@@ -149,15 +149,14 @@ struct evpl_rpc2_conn {
     uint64_t                         requests_done, inflight;
     uint32_t                         observed_program_mask;
 
-    /* Server requests received on this connection and not yet ended (replied
-     * to or discarded), as a doubly linked list through the requests'
-     * conn_prev and conn_next; NULL when there are none.  A request joins when
-     * it is dispatched and leaves when it ends.  A server may still be
-     * executing calls when the peer goes away, and each of those requests
-     * keeps pointing here; so a connection that disconnects with any
-     * outstanding becomes EVPL_RPC2_CONN_CLOSING, and is freed when the list
-     * empties.  Their replies are not sent.  Touched only on the owner thread. */
-    struct evpl_rpc2_request        *server_requests;
+    /* Number of server requests received on this connection and not yet
+     * ended (replied to or discarded); the list itself is request_list at the
+     * end of the struct.  A server may still be executing calls when the peer
+     * goes away, and each of those requests keeps pointing here; so a
+     * connection that disconnects with any outstanding becomes
+     * EVPL_RPC2_CONN_CLOSING, and is freed when the last of them ends.  Their
+     * replies are not sent. */
+    int                              server_requests;
     enum evpl_rpc2_conn_state state;
 
     /* TCP record-mark reassembly accumulator (unused for RDMA).
@@ -170,9 +169,16 @@ struct evpl_rpc2_conn {
     /* Server requests on this connection still reading their call chunks.
      * The transport completes every RDMA read before it reports the
      * disconnect, so this is zero by then; rpc2 aborts if it is not.
-     * Appended at the end of the struct to keep earlier fields at their
-     * offsets. */
+     * Fields are appended at the end of the struct to keep earlier fields at
+     * their offsets. */
     int                              reads_waiting;
+
+    /* The server requests counted by server_requests, as a doubly linked list
+     * through fields private to rpc2.c; NULL when there are none.  A request
+     * joins when its call is received (also one that is denied) and leaves
+     * when it ends.  Touched only on the owner thread.  Consumers that want a
+     * count read `inflight`. */
+    struct evpl_rpc2_request        *request_list;
 };
 
 typedef void (*evpl_rpc2_notify_callback_t)(
@@ -209,26 +215,49 @@ evpl_rpc2_thread_init(
     void                       *private_data);
 
 /*
+ * The drain deadline is in milliseconds.  EVPL_RPC2_DRAIN_WARN_MS is how long a
+ * drain runs before it reports what it still holds.  A deadline of
+ * EVPL_RPC2_DRAIN_MAX_MS (1000000000 ms, about 11.6 days) or more means no
+ * deadline; EVPL_RPC2_DRAIN_NO_DEADLINE says so at the call site.  The timer
+ * interval is in microseconds and is converted to nanoseconds, so below the
+ * maximum the product stays under 2^64.
+ */
+#define EVPL_RPC2_DRAIN_WARN_MS     5000
+#define EVPL_RPC2_DRAIN_MAX_MS      1000000000ULL
+#define EVPL_RPC2_DRAIN_NO_DEADLINE EVPL_RPC2_DRAIN_MAX_MS
+
+/*
  * Destroy an rpc2 thread.
  *
  * Closes every connection on the thread, then drains.  The drain keeps running
- * the thread's event loop, so replies and discards the application makes are
- * processed, and returns only when every server request on the thread has
- * ended, by reply or by discard, and every connection, including one that
- * disconnected with requests outstanding, has been freed.  The request-end
- * hook of each request has then run exactly once.  Only then is the thread
- * freed.
+ * the thread's event loop, and returns only when every server request on the
+ * thread has ended, by reply or by discard, and every connection, including
+ * one that disconnected with requests outstanding, has been freed.  The
+ * request-end hook of each request has then run exactly once.  Only then is
+ * the thread freed.
  *
- * Ending or discarding the requests it holds during the drain is the
- * application's job; libevpl does not discard requests on its behalf.
+ * The connections are already closing, so a reply sent during the drain is
+ * dropped, not sent: send every reply the clients are to receive before
+ * calling this.  The drain only lets the application end what it holds.  It
+ * does not end requests on the application's behalf.
  *
- * drain_deadline_ms bounds the wait.  If any server request is still in flight
- * when it expires, the process aborts with a message naming how many.  When it
- * is longer than five seconds, a warning naming the requests still in flight
- * is logged once, five seconds in; a drain that finishes sooner logs nothing.
- * Zero aborts at the first pass of the event loop that finds a request still
- * in flight.  A value of 1000000000 (about 11 days) or more means no deadline:
- * the drain waits indefinitely, and still warns at five seconds.
+ * Requirements:
+ *  - Stop and detach every server on the thread first (evpl_rpc2_server_detach).
+ *    A server still attached when this is called aborts the process.
+ *  - Open no client connections during the drain; evpl_rpc2_client_connect
+ *    aborts the process while it runs.
+ *  - Call it on the owner thread.  The caller is blocked in it, so held
+ *    requests must be ended from callbacks that the drain's own loop runs:
+ *    timers, deferrals and doorbells on the thread's evpl.
+ *
+ * drain_deadline_ms bounds the whole drain.  If any connection or request is
+ * still held when it expires, the process aborts; the error log names the
+ * thread and lists up to four held requests with their xid, program, version,
+ * procedure and age.  A deadline of zero requires that the drain finish in the
+ * first pass of the event loop.  When the deadline is longer than
+ * EVPL_RPC2_DRAIN_WARN_MS, the same report is logged at error level that long
+ * into a drain that is still running; with no deadline it repeats every minute.
+ * A drain that finishes sooner logs nothing.
  */
 EVPL_RPC2_API void
 evpl_rpc2_thread_destroy(

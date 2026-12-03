@@ -6,9 +6,9 @@
 /*
  * Destroying an rpc2 thread with server requests in flight.
  *
- * Every mode holds server requests, destroys the thread, and has the
- * application end them from inside the destroy, the way a server releases the
- * requests it was holding at shutdown.  Modes:
+ * Every mode holds server requests and destroys the thread.  Unless it says
+ * otherwise, the application ends the held requests from inside the destroy,
+ * the way a server releases the requests it was holding at shutdown.  Modes:
  *
  *   t60       Six held requests, three on a forechannel connection and three
  *             on a backchannel (a client connection that carries a server
@@ -18,15 +18,29 @@
  *             exactly once for each request, and there is no AddressSanitizer
  *             or LeakSanitizer error.
  *   deadline  Three held requests are never ended.  Thread destroy is given a
- *             100 ms deadline and aborts with a message naming the three.  No
- *             warning is logged first: the deadline is under five seconds.  A
- *             death test.
+ *             100 ms deadline and aborts with a message naming the thread and
+ *             listing the held requests.  No warning is logged first: the
+ *             deadline is under five seconds.  A death test.
+ *   zero_held Like deadline with a deadline of 0: the first pass of the loop
+ *             finds the requests still held and aborts.  A death test.
+ *   zero_idle Deadline 0 with nothing held and no connection: destroy returns
+ *             at once and nothing aborts.
+ *   idle_conn A connection with no request in flight survives the first pass
+ *             of the drain's loop, and the deadline, 0, passes while it is
+ *             still there.  The abort must name the connection, not a count of
+ *             requests.  A death test.
+ *   connect_in_drain
+ *             A timer inside the drain opens a client connection.  Thread
+ *             destroy aborts instead of waiting on a connection nothing closes.
+ *             A death test.
+ *   attached  Thread destroy is called with the server still attached and
+ *             aborts.  A death test.
  *   warn      On the virtual clock, two held requests are ended 12 s into the
- *             drain, with a 30 s deadline.  One warning naming the two is
+ *             drain, with a 30 s deadline.  One report naming the two is
  *             logged, at 5 s, and not again.
  *   nolimit   Like warn, but the deadline is UINT64_MAX, which means no
- *             deadline.  The drain must not abort (a wrapped timer would fire
- *             at once) and still warns once, at 5 s.
+ *             deadline.  The drain must not abort and still reports once, at
+ *             5 s, before the release.
  *   nolimit_wrap
  *             The same with the deadline 18446744073710 ms.  Multiplied by
  *             1000 for microseconds and again by 1000 for nanoseconds, that
@@ -34,8 +48,14 @@
  *             aborts the drain with both requests still held.  Unlike
  *             UINT64_MAX, whose wrapped timer sorts last and fires only after
  *             the release, this value makes the mode fail without the clamp.
+ *   nolimit_repeat
+ *             With no deadline and a request held for 130 s, the report is
+ *             logged at 5 s and repeats every minute: three times in all.
  *   quiet     On the virtual clock, two held requests are ended 2 s into the
- *             drain.  The drain finishes before 5 s and logs nothing.
+ *             drain.  The drain finishes before 5 s and logs nothing.  The
+ *             loop then runs for 40 s more of virtual time, past the instants
+ *             at which the drain's timers would have fired, so a timer left
+ *             armed on the stack of thread destroy would be found.
  *   mixed     Five held requests across five connections: three forechannel
  *             connections whose client disconnected first, so their server
  *             side is CLOSING with a request each, then one open forechannel
@@ -56,6 +76,12 @@
  *             series' sample count stays 1, the sample taken before the detach.
  *             Meaningful in the Debug (AddressSanitizer) build; in Release it
  *             passes whatever detach does.
+ *   two_servers
+ *             Two servers attached to one thread, a connection and a held
+ *             request on each.  Detaching the first leaves the second's
+ *             connection with its binding: it still counts toward its server,
+ *             is still visited by evpl_rpc2_visit_connections, and its request
+ *             is still sampled by its metric when it is answered.
  */
 
 #include <getopt.h>
@@ -69,7 +95,9 @@
 
 #include "server_shutdown_drain_xdr.h"
 #include "lifecycle_harness.h"
+#ifndef _WIN32
 #include "lifecycle_death.h"
+#endif /* ifndef _WIN32 */
 
 enum mode {
     MODE_T60,
@@ -80,6 +108,13 @@ enum mode {
     MODE_MIXED,
     MODE_NOLIMIT,
     MODE_NOLIMIT_WRAP,
+    MODE_NOLIMIT_REPEAT,
+    MODE_ZERO_HELD,
+    MODE_ZERO_IDLE,
+    MODE_IDLE_CONN,
+    MODE_CONNECT_IN_DRAIN,
+    MODE_ATTACHED,
+    MODE_TWO_SERVERS,
 };
 
 #define VIRTUAL_STEP_NS (100ULL * 1000 * 1000)
@@ -94,7 +129,7 @@ static struct lc_fixture      fixture;
 static struct lc_state        state;
 static struct lc_call         calls[LC_MAX_HELD];
 static struct evpl_timer      release_timer;
-static int                    draining; /* thread destroy has begun */
+static int                    draining; /* the virtual clock advances */
 static int                    warnings; /* drain warnings logged */
 
 static struct evpl_loop_hooks hooks;
@@ -109,16 +144,25 @@ real_now_ns(void)
 {
     struct timespec ts;
 
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    evpl_clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 } /* real_now_ns */
 
 static uint64_t released_ns; /* real clock at the release */
 
 static int
+death_mode(void)
+{
+    return mode == MODE_DEADLINE || mode == MODE_ZERO_HELD ||
+           mode == MODE_IDLE_CONN || mode == MODE_CONNECT_IN_DRAIN ||
+           mode == MODE_ATTACHED;
+} /* death_mode */
+
+static int
 nolimit_mode(void)
 {
-    return mode == MODE_NOLIMIT || mode == MODE_NOLIMIT_WRAP;
+    return mode == MODE_NOLIMIT || mode == MODE_NOLIMIT_WRAP ||
+           mode == MODE_NOLIMIT_REPEAT;
 } /* nolimit_mode */
 
 /* Looking a protocol up initializes evpl, and the virtual clock has to be set
@@ -152,7 +196,7 @@ log_probe(
     vsnprintf(text, sizeof(text), fmt, argp);
     fprintf(stderr, "%s %s: %s\n", level, module, text);
 
-    if (strstr(text, "still draining 2 server requests after 5000 ms")) {
+    if (strstr(text, "drain: still draining: 2 server requests in flight")) {
         warnings++;
     }
 } /* log_probe */
@@ -182,10 +226,17 @@ release_all(
 
     (void) timer;
 
-    if (mode == MODE_WARN || nolimit_mode()) {
+    if (mode == MODE_WARN || mode == MODE_NOLIMIT ||
+        mode == MODE_NOLIMIT_WRAP) {
         evpl_test_abort_if(warnings != 1,
                            "at the release the drain had logged %d warnings, "
                            "expected 1", warnings);
+    }
+
+    if (mode == MODE_NOLIMIT_REPEAT) {
+        evpl_test_abort_if(warnings != 3,
+                           "at the release the drain had logged %d reports, "
+                           "expected 3 (5 s, 65 s, 125 s)", warnings);
     }
 
     if (mode == MODE_QUIET) {
@@ -456,12 +507,165 @@ run_mixed(void)
     return 0;
 } /* run_mixed */
 
+/* Counts the connections evpl_rpc2_visit_connections reports for `server`. */
+struct visit_count {
+    struct evpl_rpc2_server *server;
+    int                      n;
+};
+
+static int
+count_visit(
+    const struct evpl_rpc2_connection_info *info,
+    void                                   *private_data)
+{
+    struct visit_count *vc = private_data;
+
+    if (info->server == vc->server) {
+        vc->n++;
+    }
+
+    return 1;
+} /* count_visit */
+
+static int
+visits_of(
+    struct evpl_rpc2_thread *thread,
+    struct evpl_rpc2_server *server)
+{
+    struct visit_count vc = { server, 0 };
+    int                truncated;
+
+    evpl_rpc2_visit_connections(thread, 64, count_visit, &vc, &truncated);
+
+    return vc.n;
+} /* visits_of */
+
+/* Two servers on one thread; detaching one must leave the other's connections
+ * as they were. */
+static int
+run_two_servers(void)
+{
+    struct prometheus_metrics          *metrics;
+    struct prometheus_histogram        *histogram;
+    struct prometheus_histogram_series *series[8] = { NULL };
+    struct evpl_rpc2_server            *second;
+    struct evpl_endpoint               *second_endpoint;
+    struct evpl_rpc2_conn              *conn1, *conn2, *server_side2;
+    long                                count;
+    int                                 want;
+
+    test_evpl_config();
+    resolve_protocol();
+
+    metrics   = prometheus_metrics_create(NULL, NULL, 0);
+    histogram = prometheus_metrics_create_histogram_time(
+        metrics, "rpc2_detach_test_seconds", "detach test request latency", 33);
+    series[1] = prometheus_histogram_create_series(
+        histogram, (const char *[]) { "test" },
+        (const char *[]) { "detach" }, 1);
+
+    lc_setup_metrics(&fixture, &state, proto, port, argv0, series, 8);
+
+    /* The second server serves the same program on an address of its own. */
+    second          = evpl_rpc2_server_init(fixture.programs, 1);
+    second_endpoint = evpl_endpoint_create(
+        test_address(proto, evpl_protocol_is_inproc(proto) ?
+                     "inproc://rpc2-drain-second" : "127.0.0.1", argv0),
+        evpl_protocol_is_inproc(proto) ? 0 : port + 1);
+    evpl_test_abort_if(evpl_rpc2_server_start(second, proto, second_endpoint),
+                       "the second server could not listen");
+    evpl_rpc2_server_attach(fixture.thread, second, &state);
+
+    /* A connection and a held request on each server. */
+    conn1 = lc_connect(&fixture, &state, proto, 0);
+    lc_send_greet(fixture.evpl, &fixture.fore, conn1, 1, &calls[0]);
+    lc_wait_until(&fixture, &state.nheld, 1, 5000, "the first request");
+
+    want  = state.naccepted + 1;
+    conn2 = evpl_rpc2_client_connect(fixture.thread, proto, second_endpoint,
+                                     NULL, 0, NULL);
+    evpl_test_abort_if(!conn2, "no client for the second server");
+    lc_wait_until(&fixture, &state.naccepted, want, 5000,
+                  "the second server to accept");
+    server_side2 = state.accepted[want - 1];
+    lc_send_greet(fixture.evpl, &fixture.fore, conn2, 2, &calls[1]);
+    lc_wait_until(&fixture, &state.nheld, 2, 5000, "the second request");
+
+    evpl_test_abort_if(evpl_rpc2_server_connection_count(fixture.thread,
+                                                         fixture.server) != 1 ||
+                       evpl_rpc2_server_connection_count(fixture.thread,
+                                                         second) != 1,
+                       "each server should hold one connection");
+
+    evpl_rpc2_server_stop(fixture.server);
+    evpl_rpc2_server_detach(fixture.thread, fixture.server);
+
+    evpl_test_abort_if(server_side2->server_binding == NULL,
+                       "detaching the first server stripped the second "
+                       "server's connection of its binding");
+    evpl_test_abort_if(evpl_rpc2_server_connection_count(fixture.thread,
+                                                         second) != 1,
+                       "the second server lost its connection count (%u)",
+                       evpl_rpc2_server_connection_count(fixture.thread,
+                                                         second));
+    evpl_test_abort_if(visits_of(fixture.thread, second) != 1,
+                       "evpl_rpc2_visit_connections no longer reports the "
+                       "second server's connection");
+    evpl_test_abort_if(visits_of(fixture.thread, fixture.server) != 0,
+                       "evpl_rpc2_visit_connections still reports a "
+                       "connection of the detached server");
+
+    /* The second server's request is still sampled by its metric; the first
+     * server's, which forgot its metric, is not and does not fault. */
+    lc_release(fixture.evpl, &state, 1, 0);
+    lc_wait_until(&fixture, &calls[1].done, 1, 5000, "the second reply");
+    count = detach_series_count(metrics);
+    evpl_test_abort_if(count != 1,
+                       "after the second server's reply the series counted "
+                       "%ld samples, expected 1", count);
+
+    lc_release(fixture.evpl, &state, 0, 0);
+    lc_wait_until(&fixture, &calls[0].done, 1, 5000, "the first reply");
+    count = detach_series_count(metrics);
+    evpl_test_abort_if(count != 1,
+                       "after the detached server's reply the series counted "
+                       "%ld samples, expected 1", count);
+
+    evpl_rpc2_server_stop(second);
+    evpl_rpc2_server_detach(fixture.thread, second);
+    evpl_rpc2_thread_destroy(fixture.thread, 5000);
+    evpl_rpc2_server_destroy(second);
+    evpl_rpc2_server_destroy(fixture.server);
+    evpl_destroy(fixture.evpl);
+
+    prometheus_histogram_destroy_series(histogram, series[1]);
+    prometheus_histogram_destroy(metrics, histogram);
+    prometheus_metrics_destroy(metrics);
+
+    printf("Test PASSED\n");
+    return 0;
+} /* run_two_servers */
+
+/* A client connection opened from inside the drain. */
+static void
+connect_in_drain(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    (void) evpl;
+    (void) timer;
+
+    evpl_rpc2_client_connect(fixture.thread, proto, fixture.endpoint, NULL, 0,
+                             NULL);
+} /* connect_in_drain */
+
 static int
 run(void)
 {
     struct evpl_global_config *config        = evpl_global_config_init();
     int                        virtual_clock = mode == MODE_WARN ||
         mode == MODE_QUIET || nolimit_mode();
+    int                        detach = 1;
     uint64_t                   deadline_ms = 5000, release_ms = 0;
     int                        nheld = 0, i;
 
@@ -501,6 +705,13 @@ run(void)
             deadline_ms = mode == MODE_NOLIMIT ? UINT64_MAX : 18446744073710ULL;
             release_ms  = 12000;
             break;
+        case MODE_NOLIMIT_REPEAT:
+            evpl_set_log_fn(log_probe, NULL);
+            hold_requests(1, 1);
+            nheld       = 2;
+            deadline_ms = UINT64_MAX;
+            release_ms  = 130000;
+            break;
         case MODE_QUIET:
             evpl_set_log_fn(log_probe, NULL);
             hold_requests(1, 1);
@@ -508,14 +719,38 @@ run(void)
             deadline_ms = 30000;
             release_ms  = 2000;
             break;
+        case MODE_ZERO_HELD:
+            hold_requests(3, 0);
+            nheld       = 3;
+            deadline_ms = 0;
+            break;
+        case MODE_ZERO_IDLE:
+            deadline_ms = 0;
+            break;
+        case MODE_IDLE_CONN:
+            lc_connect(&fixture, &state, proto, 0);
+            deadline_ms = 0;
+            break;
+        case MODE_CONNECT_IN_DRAIN:
+            hold_requests(1, 0);
+            nheld = 1;
+            evpl_add_oneshot_timer(fixture.evpl, &release_timer,
+                                   connect_in_drain, 50 * 1000);
+            break;
+        case MODE_ATTACHED:
+            detach = 0;
+            break;
         case MODE_DETACH_METRIC:
+        case MODE_TWO_SERVERS:
         case MODE_MIXED:
             evpl_test_abort_if(1, "this mode has its own runner");
             break;
     } /* switch */
 
-    evpl_rpc2_server_stop(fixture.server);
-    evpl_rpc2_server_detach(fixture.thread, fixture.server);
+    if (detach) {
+        evpl_rpc2_server_stop(fixture.server);
+        evpl_rpc2_server_detach(fixture.thread, fixture.server);
+    }
 
     if (release_ms) {
         evpl_add_oneshot_timer(fixture.evpl, &release_timer, release_all,
@@ -542,7 +777,7 @@ run(void)
                                                  1000000));
     }
 
-    if (mode == MODE_DEADLINE) {
+    if (death_mode()) {
         fprintf(stderr, "no abort\n");
         return 0;
     }
@@ -557,9 +792,16 @@ run(void)
                            state.held[i].ends);
     }
 
-    if (mode == MODE_WARN || nolimit_mode()) {
+    if (mode == MODE_WARN || mode == MODE_NOLIMIT ||
+        mode == MODE_NOLIMIT_WRAP) {
         evpl_test_abort_if(warnings != 1,
                            "the drain logged %d warnings in all, expected 1",
+                           warnings);
+    }
+
+    if (mode == MODE_NOLIMIT_REPEAT) {
+        evpl_test_abort_if(warnings != 3,
+                           "the drain logged %d reports in all, expected 3",
                            warnings);
     }
 
@@ -567,6 +809,15 @@ run(void)
         evpl_test_abort_if(warnings != 0,
                            "the drain logged %d warnings, expected none",
                            warnings);
+    }
+
+    if (mode == MODE_QUIET) {
+        /* The thread is gone.  Run the loop past the instants at which the
+         * drain's warning and deadline would have fired: a timer left armed on
+         * the stack of thread destroy is found here. */
+        draining = 1;
+        lc_settle(&fixture, 400);
+        draining = 0;
     }
 
     evpl_set_loop_hooks(fixture.evpl, NULL);
@@ -581,7 +832,7 @@ static void
 usage(const char *prog_name)
 {
     fprintf(stderr,
-            "Usage: %s [-r protocol] [-p port] -m t60|deadline|warn|nolimit|nolimit_wrap|quiet|detach_metric|mixed\n",
+            "Usage: %s [-r protocol] [-p port] -m t60|deadline|zero_held|zero_idle|idle_conn|connect_in_drain|attached|warn|nolimit|nolimit_wrap|nolimit_repeat|quiet|detach_metric|mixed|two_servers\n",
             prog_name);
     exit(1);
 } /* usage */
@@ -614,6 +865,20 @@ main(
                     mode = MODE_NOLIMIT;
                 } else if (!strcmp(optarg, "nolimit_wrap")) {
                     mode = MODE_NOLIMIT_WRAP;
+                } else if (!strcmp(optarg, "nolimit_repeat")) {
+                    mode = MODE_NOLIMIT_REPEAT;
+                } else if (!strcmp(optarg, "zero_held")) {
+                    mode = MODE_ZERO_HELD;
+                } else if (!strcmp(optarg, "zero_idle")) {
+                    mode = MODE_ZERO_IDLE;
+                } else if (!strcmp(optarg, "idle_conn")) {
+                    mode = MODE_IDLE_CONN;
+                } else if (!strcmp(optarg, "connect_in_drain")) {
+                    mode = MODE_CONNECT_IN_DRAIN;
+                } else if (!strcmp(optarg, "attached")) {
+                    mode = MODE_ATTACHED;
+                } else if (!strcmp(optarg, "two_servers")) {
+                    mode = MODE_TWO_SERVERS;
                 } else if (!strcmp(optarg, "quiet")) {
                     mode = MODE_QUIET;
                 } else if (!strcmp(optarg, "detach_metric")) {
@@ -629,8 +894,17 @@ main(
         } /* switch */
     }
 
-    if (mode == MODE_DEADLINE) {
+    if (death_mode()) {
+#ifdef _WIN32
+        fprintf(stderr, "a death test needs fork\n");
+        return 1;
+#else  /* ifdef _WIN32 */
         return lc_expect_abort(run);
+#endif /* ifdef _WIN32 */
+    }
+
+    if (mode == MODE_TWO_SERVERS) {
+        return run_two_servers();
     }
 
     if (mode == MODE_DETACH_METRIC) {

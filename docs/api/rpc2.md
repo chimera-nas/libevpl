@@ -29,11 +29,17 @@ An RPC2 thread belongs to the thread that called `evpl_rpc2_thread_init`, which 
 
 ### Shutting down a thread
 
-`evpl_rpc2_thread_destroy(thread, drain_deadline_ms)` closes every connection on the thread and then drains. The drain keeps running the thread's event loop, so replies and discards the application makes while it runs are processed, and it returns only when every server request on the thread has ended and every connection, including one that disconnected with requests outstanding, has been freed. The request-end hook of each request has then run exactly once. libevpl does not end the requests on the application's behalf: the application must reply to or discard each request it holds.
+`evpl_rpc2_thread_destroy(thread, drain_deadline_ms)` closes every connection on the thread and then drains. The drain keeps running the thread's event loop and returns only when every server request on the thread has ended and every connection, including one that disconnected with requests outstanding, has been freed. The request-end hook of each request has then run exactly once.
 
-`drain_deadline_ms` bounds the wait. If any server request is still in flight when it expires, the process aborts with a message naming how many. When the deadline is longer than five seconds, a warning naming the requests still in flight is logged once, five seconds in. A drain that finishes sooner logs nothing. A deadline of 1000000000 ms (about 11 days) or more means no deadline: the drain waits indefinitely, and still logs the five second warning.
+The connections are already closing, so a reply sent during the drain is dropped, not sent. Send every reply the clients are to receive before calling `evpl_rpc2_thread_destroy`. The drain only lets the application end the requests it holds, by reply or by discard; libevpl does not end them on its behalf. The caller is blocked in the call, so those requests must be ended from callbacks that the drain's own event loop runs: timers, deferrals and doorbells on the thread's evpl.
 
-Stop and detach every server that listens on the thread before calling `evpl_rpc2_thread_destroy`. A listener that is still attached can accept a new connection after the connections were closed, and the drain then waits for it; the deadline counts requests, so with none in flight it never expires.
+Requirements:
+
+- Stop and detach every server that listens on the thread (`evpl_rpc2_server_detach`) before calling `evpl_rpc2_thread_destroy`. A thread with a server still attached aborts the process at the call.
+- Open no client connections while it runs. `evpl_rpc2_client_connect` aborts the process during the drain.
+- Call it on the owner thread.
+
+`drain_deadline_ms` bounds the whole drain, connections as well as requests. If any connection or request is still held when it expires, the process aborts. Before it aborts, the thread logs, at error level, a line naming the thread and the counts, and up to four held requests, one per line, with xid, program, version, procedure and age. A deadline of zero requires the drain to finish in the first pass of the event loop. When the deadline is longer than `EVPL_RPC2_DRAIN_WARN_MS` (5000), the same report is logged at that point in a drain that is still running; a drain that finishes sooner logs nothing. `EVPL_RPC2_DRAIN_MAX_MS` (1000000000 ms, about 11.6 days) or more, also written `EVPL_RPC2_DRAIN_NO_DEADLINE`, means no deadline: the drain waits indefinitely, logs the report at five seconds, and repeats it every minute.
 
 ## Types
 

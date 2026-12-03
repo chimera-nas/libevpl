@@ -32,6 +32,15 @@
 
 #include "rpc2/rpc2_cursor.h"
 
+/* The public struct evpl_rpc2_conn grows only at its end: consumers built
+ * against an earlier header read these fields at these offsets (LP64). */
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(offsetof(struct evpl_rpc2_conn, server_requests) == 180 &&
+               offsetof(struct evpl_rpc2_conn, state) == 184 &&
+               offsetof(struct evpl_rpc2_conn, reads_waiting) == 212,
+               "struct evpl_rpc2_conn offsets changed");
+#endif /* if UINTPTR_MAX == UINT64_MAX */
+
 /* Roles for the evpl_rpc2_queue_depth gauge: a request is in flight on the
  * server (CALL received, reply not yet sent) or the client (CALL sent,
  * reply not yet received).  Each rpc2 thread keeps one gauge instance per
@@ -81,8 +90,8 @@ struct evpl_rpc2_request {
     uint16_t                              pending_reads;
     int                                   read_status; /* first failure of a call chunk read */
     uint8_t                               dbg_reply_sent; /* RNR diag: 1 once reply SENT */
-    uint8_t                               conn_ref;  /* on conn->server_requests */
-    struct evpl_rpc2_request             *conn_prev; /* conn->server_requests list */
+    uint8_t                               conn_ref;  /* on conn->request_list */
+    struct evpl_rpc2_request             *conn_prev; /* conn->request_list list */
     struct evpl_rpc2_request             *conn_next;
     struct evpl_bind                     *bind;
     struct evpl_rpc2_conn                *conn;
@@ -424,9 +433,10 @@ evpl_rpc2_request_free(
 
         request->conn_ref = 0;
         conn->inflight--;
+        conn->server_requests--;
         conn->requests_done++;
-        DL_DELETE2(conn->server_requests, request, conn_prev, conn_next);
-        if (conn->server_requests == NULL &&
+        DL_DELETE2(conn->request_list, request, conn_prev, conn_next);
+        if (conn->server_requests == 0 &&
             conn->state == EVPL_RPC2_CONN_CLOSING) {
             DL_DELETE(thread->closing, conn);
             evpl_free(conn);
@@ -465,7 +475,8 @@ evpl_rpc2_request_free(
     LL_PREPEND(thread->free_requests, request);
 } /* evpl_rpc2_request_free */
 
-/* A server request joins its connection's list when it is dispatched. */
+/* A server request joins its connection's list when its call is received
+ * (evpl_rpc2_recv_msg), also when the call is denied. */
 static inline void
 evpl_rpc2_conn_track_request(
     struct evpl_rpc2_conn    *conn,
@@ -474,7 +485,8 @@ evpl_rpc2_conn_track_request(
     request->conn     = conn;
     request->conn_ref = 1;
     conn->inflight++;
-    DL_APPEND2(conn->server_requests, request, conn_prev, conn_next);
+    conn->server_requests++;
+    DL_APPEND2(conn->request_list, request, conn_prev, conn_next);
 } /* evpl_rpc2_conn_track_request */
 
 static FORCE_INLINE uint32_t
@@ -4416,7 +4428,7 @@ evpl_rpc2_event(
              * decrements server_requests, and must not free a connection the
              * handler is still using.  From CLOSING on, the bind is back on
              * the free list, so every state test comes before any bind test. */
-            if (rpc2_conn->server_requests == NULL) {
+            if (rpc2_conn->server_requests == 0) {
                 evpl_free(rpc2_conn);
             } else {
                 rpc2_conn->state = EVPL_RPC2_CONN_CLOSING;
@@ -4557,17 +4569,21 @@ evpl_rpc2_drain_wake(
     /* Nothing to do: the pass of the loop is the wakeup. */
 } /* evpl_rpc2_drain_wake */
 
-/* The drain waits for in-flight server requests; if the deadline passes with
- * any still in flight it aborts, and when the deadline is long it warns once
- * on the way.  Both are one-shot timers on the thread's own event loop, so the
- * loop wakes for them, and on a virtual clock they fire when the test moves
+/* The drain runs the thread's event loop until every connection has been freed.
+ * Two timers on that loop bound and report it: a warning that names what the
+ * thread still holds, and the deadline, which aborts with the same account if
+ * the loop is still running when it fires.  The loop leaves only when
+ * `conns` and `closing` are both empty, so a deadline that fires while the
+ * loop runs finds something left, except when the last connection went in the
+ * same pass, which the check at expiry allows for.  Both timers are on the
+ * thread's own event loop, so on a virtual clock they fire when the test moves
  * time. */
-#define EVPL_RPC2_DRAIN_WARN_MS 5000
 
-/* A deadline at or above this is no deadline.  The timer interval is in
- * microseconds and the timer code converts it to nanoseconds, so the value is
- * multiplied by 1000 * 1000; below this, that stays under 2^64. */
-#define EVPL_RPC2_DRAIN_MAX_MS  1000000000ULL
+/* How often the warning repeats once a drain has no deadline. */
+#define EVPL_RPC2_DRAIN_REPEAT_MS 60000
+
+/* How many held requests a report lists, one line each. */
+#define EVPL_RPC2_DRAIN_LIST_MAX  4
 
 struct evpl_rpc2_drain {
     struct evpl_rpc2_thread *thread;
@@ -4581,28 +4597,80 @@ struct evpl_rpc2_drain {
 static int
 evpl_rpc2_thread_server_requests(struct evpl_rpc2_thread *thread)
 {
-    struct evpl_rpc2_conn    *conn;
-    struct evpl_rpc2_request *request;
-    int                       n = 0;
+    struct evpl_rpc2_conn *conn;
+    int                    n = 0;
 
     DL_FOREACH(thread->conns, conn)
     {
-        DL_FOREACH2(conn->server_requests, request, conn_next)
+        n += conn->server_requests;
+    }
+
+    DL_FOREACH(thread->closing, conn)
+    {
+        n += conn->server_requests;
+    }
+
+    return n;
+} /* evpl_rpc2_thread_server_requests */
+
+static void
+evpl_rpc2_drain_log_request(
+    struct evpl_rpc2_thread  *thread,
+    struct evpl_rpc2_request *request)
+{
+    uint64_t age_ms = prometheus_stopwatch_elapsed_ns(&request->timestamp) /
+        1000000;
+
+    /* request->program is NULL for a call that was denied before dispatch.
+     * Nothing here reads a connection's bind: a CLOSING connection's bind is
+     * already back on the free list. */
+    evpl_rpc2_error("rpc2 thread %d drain: held request xid %u "
+                    "program %u version %u procedure %u, %llu ms old",
+                    thread->id, request->xid,
+                    request->program ? request->program->program : 0,
+                    request->program ? request->program->version : 0,
+                    request->proc,
+                    (unsigned long long) age_ms);
+} /* evpl_rpc2_drain_log_request */
+
+/* One line of totals, then up to EVPL_RPC2_DRAIN_LIST_MAX held requests. */
+static void
+evpl_rpc2_drain_report(
+    struct evpl_rpc2_thread *thread,
+    const char              *what)
+{
+    struct evpl_rpc2_conn    *conn;
+    struct evpl_rpc2_request *request;
+    int                       nconns = 0, nclosing = 0, listed = 0;
+    int                       n = evpl_rpc2_thread_server_requests(thread);
+
+    DL_COUNT(thread->conns, conn, nconns);
+    DL_COUNT(thread->closing, conn, nclosing);
+
+    evpl_rpc2_error("rpc2 thread %d drain: %s: %d server requests in flight, "
+                    "%d open connections, %d closing connections",
+                    thread->id, what, n, nconns, nclosing);
+
+    DL_FOREACH(thread->conns, conn)
+    {
+        DL_FOREACH2(conn->request_list, request, conn_next)
         {
-            n++;
+            if (listed++ < EVPL_RPC2_DRAIN_LIST_MAX) {
+                evpl_rpc2_drain_log_request(thread, request);
+            }
         }
     }
 
     DL_FOREACH(thread->closing, conn)
     {
-        DL_FOREACH2(conn->server_requests, request, conn_next)
+        DL_FOREACH2(conn->request_list, request, conn_next)
         {
-            n++;
+            if (listed++ < EVPL_RPC2_DRAIN_LIST_MAX) {
+                evpl_rpc2_drain_log_request(thread, request);
+            }
         }
     }
-
-    return n;
-} /* evpl_rpc2_thread_server_requests */
+} /* evpl_rpc2_drain_report */
 
 static void
 evpl_rpc2_drain_warn(
@@ -4611,13 +4679,16 @@ evpl_rpc2_drain_warn(
 {
     struct evpl_rpc2_drain *drain = container_of(timer, struct evpl_rpc2_drain,
                                                  warn_timer);
-    int                     n = evpl_rpc2_thread_server_requests(drain->thread);
 
-    (void) evpl;
+    if (drain->thread->conns || drain->thread->closing) {
+        evpl_rpc2_drain_report(drain->thread, "still draining");
 
-    if (n) {
-        evpl_rpc2_error("rpc2 thread drain: still draining %d server requests "
-                        "after %d ms", n, EVPL_RPC2_DRAIN_WARN_MS);
+        /* With no deadline this is the only sign of a hang that can last
+         * forever, so it repeats, slowly. */
+        if (drain->deadline_ms >= EVPL_RPC2_DRAIN_MAX_MS) {
+            evpl_add_oneshot_timer(evpl, timer, evpl_rpc2_drain_warn,
+                                   EVPL_RPC2_DRAIN_REPEAT_MS * 1000);
+        }
     }
 } /* evpl_rpc2_drain_warn */
 
@@ -4626,16 +4697,20 @@ evpl_rpc2_drain_expired(
     struct evpl       *evpl,
     struct evpl_timer *timer)
 {
-    struct evpl_rpc2_drain *drain = container_of(timer, struct evpl_rpc2_drain,
-                                                 deadline_timer);
-    int                     n = evpl_rpc2_thread_server_requests(drain->thread);
+    struct evpl_rpc2_drain  *drain = container_of(timer, struct evpl_rpc2_drain,
+                                                  deadline_timer);
+    struct evpl_rpc2_thread *thread = drain->thread;
 
     (void) evpl;
 
-    evpl_rpc2_abort_if(n,
-                       "rpc2 thread drain: %d server requests still in flight "
-                       "after %llu ms", n,
-                       (unsigned long long) drain->deadline_ms);
+    if (thread->conns || thread->closing) {
+        evpl_rpc2_drain_report(thread, "deadline passed");
+    }
+
+    evpl_rpc2_abort_if(thread->conns || thread->closing,
+                       "rpc2 thread %d drain: connections or requests still "
+                       "held after %llu ms",
+                       thread->id, (unsigned long long) drain->deadline_ms);
 } /* evpl_rpc2_drain_expired */
 
 SYMBOL_EXPORT void
@@ -4648,6 +4723,11 @@ evpl_rpc2_thread_destroy(
     struct evpl_rpc2_conn    *rpc2_conn;
     struct evpl_rpc2_drain    drain = { .thread = thread, .deadline_ms = drain_deadline_ms };
     int                       role;
+
+    evpl_rpc2_abort_if(thread->servers,
+                       "rpc2 thread %d destroyed with a server still "
+                       "attached; call evpl_rpc2_server_detach for every "
+                       "server first", thread->id);
 
     DL_FOREACH(thread->conns, rpc2_conn)
     {
@@ -4670,10 +4750,10 @@ evpl_rpc2_thread_destroy(
                                drain_deadline_ms * 1000);
     }
 
-    /* Keep the loop running so that the application's replies and discards
-     * are processed.  A connection leaves `conns` when it disconnects and
-     * `closing` when its last request ends; the thread is freed only when
-     * both are empty. */
+    /* Keep the loop running so that the application can end the requests it
+     * holds; their replies are dropped, as the connections are closing.  A
+     * connection leaves `conns` when it disconnects and `closing` when its last
+     * request ends; the thread is freed only when both are empty. */
     while (thread->conns || thread->closing) {
         evpl_continue(thread->evpl);
     }
@@ -4842,7 +4922,7 @@ evpl_rpc2_conn_detach_binding(
         return;
     }
 
-    DL_FOREACH2(conn->server_requests, request, conn_next)
+    DL_FOREACH2(conn->request_list, request, conn_next)
     {
         request->metric = NULL;
     }
@@ -4933,6 +5013,10 @@ evpl_rpc2_client_connect(
 {
     struct evpl_rpc2_conn *conn;
     int                    i;
+
+    evpl_rpc2_abort_if(thread->draining,
+                       "evpl_rpc2_client_connect on rpc2 thread %d while it "
+                       "is being destroyed", thread->id);
 
     conn = evpl_zalloc(sizeof(*conn));
 
