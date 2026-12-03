@@ -260,6 +260,11 @@ evpl_rpc2_client_connect(
     int                        num_server_programs,
     void                      *server_private_data);
 
+/*
+ * Close a connection from the owner thread. Calling it on a connection
+ * that is already CLOSING does nothing: the transport has gone and the
+ * DISCONNECTED notification has already been delivered.
+ */
 EVPL_RPC2_API void
 evpl_rpc2_client_disconnect(
     struct evpl_rpc2_thread *thread,
