@@ -55,6 +55,9 @@ struct test_state {
     char                         last_principal[256];
     int                          complete;
     int                          passed;
+    /* -x: the service cannot be carried on this transport, so creating the
+     * context must fail, before anything is sent. */
+    int                          expect_refusal;
     int                          after_destroy_fired;
 };
 
@@ -173,6 +176,27 @@ gss_ready(
     struct evpl_rpc2_cred cred;
     struct Hello          request;
 
+    /*
+     * -x: integrity and privacy wrap the arguments, and rpc2 does not carry a
+     * wrapped call over RPC-over-RDMA.  Asking for such a context on an RDMA
+     * connection has to fail here, through the callback the caller is already
+     * waiting on, so no call is ever made under a service the transport
+     * cannot honour.
+     */
+    if (state->expect_refusal) {
+        if (client) {
+            evpl_test_error("client: service %u context over RDMA was "
+                            "established, expected it refused",
+                            state->service);
+        } else {
+            evpl_test_info("client: service %u context over RDMA refused",
+                           state->service);
+            state->passed = 1;
+        }
+        state->complete = 1;
+        return;
+    }
+
     if (status || !client) {
         evpl_test_error("client: context establishment failed");
         state->complete = 1;
@@ -198,7 +222,7 @@ gss_ready(
 static void
 usage(const char *p)
 {
-    fprintf(stderr, "usage: %s [-r proto] [-p port] [-s none|integrity|privacy]\n", p);
+    fprintf(stderr, "usage: %s [-r proto] [-p port] [-s none|integrity|privacy] [-x]\n", p);
     exit(1);
 } /* usage */
 
@@ -224,7 +248,7 @@ main(
     * up on its own, and a configuration handed over after that is too late. */
     test_evpl_config();
 
-    while ((opt = getopt(argc, argv, "r:p:s:")) != -1) {
+    while ((opt = getopt(argc, argv, "r:p:s:x")) != -1) {
         switch (opt) {
             case 'r':
                 if (evpl_protocol_lookup(&proto, optarg)) {
@@ -245,6 +269,9 @@ main(
                 } else {
                     usage(argv[0]);
                 }
+                break;
+            case 'x':
+                state.expect_refusal = 1;
                 break;
             default:
                 usage(argv[0]);
@@ -304,7 +331,7 @@ main(
      * -- and what it checks is that the acceptor attributes each call to the
      * principal that made it rather than to whichever context came last.
      */
-    if (state.passed) {
+    if (state.passed && !state.expect_refusal) {
         static const char *const     names[] = { "u1000", "u1001" };
         struct krb5_local_identity  *ids[2]  = { NULL, NULL };
         struct evpl_rpc2_gss_client *gss[2]  = { NULL, NULL };

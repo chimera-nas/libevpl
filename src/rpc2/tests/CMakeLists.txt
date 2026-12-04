@@ -108,6 +108,7 @@ macro(unit_test_rpc2_instance_named_args inst_name protocol bin_name)
                  COMMAND ${RPC2_TEST_EXE_${bin_name}} -r ${protocol} -p 0 ${ARGN})
 
         set_tests_properties(${_test} PROPERTIES
+            SKIP_RETURN_CODE 77
             ENVIRONMENT "TEST_FILE=${RPC2_TEST_SRC_${bin_name}};EVPL_TEST_CORE_MECH=${mech};EVPL_TEST_SOCKET_DIR=${EVPL_TEST_SOCKET_DIR}"
             TIMEOUT 30)
     endforeach()
@@ -231,6 +232,23 @@ if(KRB5_GSSAPI_FOUND)
                                  client_gss -s integrity)
     unit_test_rpc2_instance_args(client_gss_privacy STREAM_SOCKET_TCP 8212
                                  client_gss -s privacy)
+
+    # Over RPC-over-RDMA, krb5 is carried and krb5i / krb5p are refused: their
+    # arguments are wrapped, and rpc2 does not carry a wrapped call there, so
+    # the call fails at the caller instead of going out unprotected.  The
+    # server side of the same refusal is in the conformance driver.
+    unit_test_rpc2_instance_args(client_gss_none DATAGRAM_TCP_RDMA 8213
+                                 client_gss -s none)
+    unit_test_rpc2_instance_args(client_gss_integrity DATAGRAM_TCP_RDMA 8214
+                                 client_gss -s integrity -x)
+    unit_test_rpc2_instance_args(client_gss_privacy DATAGRAM_TCP_RDMA 8215
+                                 client_gss -s privacy -x)
+    unit_test_rpc2_instance_named_args(client_gss_none DATAGRAM_INPROC
+                                       client_gss -s none)
+    unit_test_rpc2_instance_named_args(client_gss_integrity DATAGRAM_INPROC
+                                       client_gss -s integrity -x)
+    unit_test_rpc2_instance_named_args(client_gss_privacy DATAGRAM_INPROC
+                                       client_gss -s privacy -x)
 endif()
 
 # Add test instances for DATAGRAM_TCP_RDMA

@@ -207,6 +207,9 @@ typedef void (*evpl_rpc2_gss_client_callback_t)(
  * The handshake is carried on the program's NULL procedure, as RFC 2203
  * section 5.2 requires, so the program must be one the peer serves.  status is
  * 0 on success; on failure the client is NULL and nothing needs freeing.
+ * Integrity and privacy are not carried over RPC-over-RDMA: on an RDMA
+ * connection only EVPL_RPC2_GSS_SVC_NONE is accepted, and any other service
+ * fails at once.
  *
  * Call it on the thread that owns the connection the context belongs to; any
  * other thread aborts the process.
