@@ -1069,7 +1069,8 @@ evpl_rpc2_send_reply(
 
         /* Integrity service (krb5i): reframe the proc results as
          * rpc_gss_integ_data before the RPC header is prepended.  Non-RDMA
-         * only (GSS over RDMA is not a supported transport).  On failure we
+         * only: over RDMA a call asking for this service is refused before it
+         * is dispatched (evpl_rpc2_gss_handle_call).  On failure we
          * fall through with the unwrapped body -- the client will reject the
          * reply's missing integrity, which is the safe outcome. */
         if (!rdma && error_stat == SUCCESS &&
@@ -2560,6 +2561,25 @@ evpl_rpc2_gss_handle_call(
         return 0;
     }
 
+    /*
+     * Over RPC-over-RDMA only the authentication service is carried.
+     * Integrity and privacy wrap the call and reply bodies, and on this
+     * transport a body may travel in chunks that never pass through the wrap,
+     * while a wrapped call too large to go inline arrives as a long call,
+     * which is not taken here.  Serving such a call would answer with a reply
+     * the client cannot verify, so the service is refused instead: RFC 2203
+     * sec 5.3.3.3 makes "an illegal service" AUTH_BADCRED.  Only DATA:
+     * context creation fixes no service (sec 5.2.2), and a DESTROY carries no
+     * body to wrap.
+     */
+    if (cred.proc == RPCSEC_GSS_DATA && request->conn->rdma &&
+        cred.service != EVPL_RPC2_GSS_SVC_NONE) {
+        evpl_rpc2_debug("rpcsec_gss: DATA service=%u not carried over "
+                        "RPC-over-RDMA -> AUTH_BADCRED", cred.service);
+        evpl_rpc2_send_reply_denied(evpl, request, AUTH_BADCRED);
+        return 0;
+    }
+
     handle = 0;
     if (cred.handle_len == sizeof(handle)) {
         memcpy(&handle, cred.handle, sizeof(handle));
@@ -3214,6 +3234,23 @@ evpl_rpc2_gss_client_create(
 
     evpl_rpc2_abort_if(!provider || !provider->init,
                        "evpl_rpc2_gss_client_create: provider has no initiator");
+
+    /*
+     * Integrity and privacy are not carried over RPC-over-RDMA: every body
+     * under them has to be wrapped, and on this transport a body may travel
+     * in a chunk the wrap never sees, while a wrapped call too large to go
+     * inline would need a long call, which is not sent.  Refuse the context
+     * here, through the callback the caller is waiting on, so that no call is
+     * ever made under a service the transport cannot honour.
+     */
+    if (conn->rdma && service != EVPL_RPC2_GSS_SVC_NONE) {
+        evpl_rpc2_error("rpcsec_gss: service %u is not carried over "
+                        "RPC-over-RDMA; context refused", service);
+        if (callback) {
+            callback(NULL, -1, private_data);
+        }
+        return;
+    }
 
     gc = calloc(1, sizeof(*gc));
 
@@ -5227,6 +5264,29 @@ evpl_rpc2_call_full(
 
     evpl_rpc2_assert_owner(thread, evpl, "evpl_rpc2_call");
 
+    /*
+     * Integrity and privacy are not carried over RPC-over-RDMA, and
+     * evpl_rpc2_gss_client_create refuses such a context on an RDMA
+     * connection.  A context made on another connection can still be named
+     * here, so refuse the call too rather than send its arguments unprotected
+     * under a service that promises otherwise.  Nothing has been set up yet;
+     * the arguments are released here, as a sent call's would be with its
+     * request.
+     */
+    if (rdma && cred && cred->flavor == EVPL_RPC2_AUTH_RPCSEC_GSS &&
+        cred->gss.client &&
+        cred->gss.client->service != EVPL_RPC2_GSS_SVC_NONE) {
+        evpl_rpc2_error("rpcsec_gss: service %u is not carried over "
+                        "RPC-over-RDMA; call refused",
+                        cred->gss.client->service);
+        evpl_iovecs_release_internal(evpl, req_iov, req_niov);
+        if (rdma_chunk) {
+            evpl_iovecs_release_internal(evpl, rdma_chunk->iov,
+                                         rdma_chunk->niov);
+        }
+        return -1;
+    }
+
     /* Allocate request for the exchange */
     request = evpl_rpc2_request_alloc(thread);
 
@@ -5291,9 +5351,8 @@ evpl_rpc2_call_full(
          * the acceptor checks.  Done here, before the header is sized, so
          * everything downstream measures the wrapped payload.
          *
-         * RDMA is excluded for the same reason the acceptor excludes it: the
-         * payload does not travel inline, so there is nothing at this layer to
-         * wrap.
+         * Never on RDMA: a call asking for either service there was refused
+         * on entry.
          */
         if (!rdma && gc->service != EVPL_RPC2_GSS_SVC_NONE) {
             int wrapped_len = 0;
