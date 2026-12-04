@@ -85,12 +85,17 @@
  *             is still sampled by its metric when it is answered.
  */
 
-#include <getopt.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef _WIN32
+#include "tests/test_options.h"
+#else  /* ifdef _WIN32 */
+#include <getopt.h>
+#endif /* ifdef _WIN32 */
 
 #include "prometheus-c.h"
 
