@@ -4776,7 +4776,7 @@ main(
 #endif /* ifdef HAVE_SPDK */
     evpl_rpc2_client_disconnect(g_thread, conn);
     evpl_rpc2_server_detach(g_thread, server);
-    evpl_rpc2_thread_destroy(g_thread);
+    evpl_rpc2_thread_destroy(g_thread, 5000);
 
     /* Only now can no further notification arrive: thread_destroy closes what
      * the run left behind and pumps until rpc2 has retired all of it. */

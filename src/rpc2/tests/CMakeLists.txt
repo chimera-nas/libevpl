@@ -339,6 +339,75 @@ foreach(mode_api wrong_evpl_send_reply:evpl_rpc2_send_reply
     endforeach()
 endforeach()
 endif()
+
+# Thread destroy with requests in flight.  The modes that expect an abort fork
+# a child, so they are POSIX only; the others run everywhere.  warn, quiet,
+# nolimit, nolimit_wrap and nolimit_repeat run on the virtual clock, so they
+# take no real time; they and the death tests use the name-addressed
+# in-process transport, which needs no port or namespace.
+unit_test_rpc2(server_shutdown_drain hello_world.x server_shutdown_drain.c)
+# detach_metric and two_servers register their own prometheus series.
+target_link_libraries(evpl_rpc2_server_shutdown_drain prometheus-c)
+
+unit_test_rpc2_instance_args(shutdown_drain_t60 STREAM_SOCKET_TCP 8121
+                             server_shutdown_drain -m t60)
+unit_test_rpc2_instance_named_args(shutdown_drain_t60 STREAM_INPROC
+                                   server_shutdown_drain -m t60)
+unit_test_rpc2_instance_named_args(shutdown_drain_t60 DATAGRAM_INPROC
+                                   server_shutdown_drain -m t60)
+unit_test_rpc2_instance_args(shutdown_drain_t60 DATAGRAM_TCP_RDMA 8208
+                             server_shutdown_drain -m t60)
+foreach(drain_mode warn nolimit nolimit_wrap nolimit_repeat quiet
+                   detach_metric mixed two_servers zero_idle)
+    unit_test_rpc2_instance_named_args(shutdown_drain_${drain_mode}
+                                       STREAM_INPROC server_shutdown_drain
+                                       -m ${drain_mode})
+endforeach()
+unit_test_rpc2_instance_named_args(shutdown_drain_quiet DATAGRAM_INPROC
+                                   server_shutdown_drain -m quiet)
+unit_test_rpc2_instance_named_args(shutdown_drain_mixed DATAGRAM_INPROC
+                                   server_shutdown_drain -m mixed)
+
+if(NOT WIN32)
+# Each death test passes only on its abort message and fails on "FAIL:" (the
+# child did not die of SIGABRT) or "no abort".  The abort message is the proof
+# of the abort: a log line of the same words would leave the child waiting for
+# its alarm, which the FAIL line reports.
+#
+# A mode whose abort comes before the drain starts, connect_in_drain and
+# attached, passes extra FAIL alternatives that name the drain's own messages.
+# If the abort it tests were softened to a log line, the drain would still
+# abort on its deadline and the child would still die of SIGABRT; only a
+# message the mode must never print tells the two apart.  The other death
+# modes pass on those messages, so they cannot share the alternatives.
+macro(shutdown_drain_death drain_mode message)
+    foreach(protocol STREAM_INPROC DATAGRAM_INPROC)
+        unit_test_rpc2_instance_named_args(shutdown_drain_${drain_mode}
+                                           ${protocol} server_shutdown_drain
+                                           -m ${drain_mode})
+        foreach(mech ${EVPL_MECHANISMS})
+            set_tests_properties(libevpl/rpc2/shutdown_drain_${drain_mode}_${protocol}_${mech}
+                PROPERTIES
+                PASS_REGULAR_EXPRESSION "${message}"
+                FAIL_REGULAR_EXPRESSION
+                    "still draining|FAIL:|no abort${ARGN}")
+        endforeach()
+    endforeach()
+endmacro()
+
+shutdown_drain_death(deadline
+    "rpc2 thread [0-9]+ drain: connections or requests still held after 100 ms")
+shutdown_drain_death(zero_held
+    "rpc2 thread [0-9]+ drain: deadline passed: [1-9][0-9]* server requests in flight")
+shutdown_drain_death(idle_conn
+    "rpc2 thread [0-9]+ drain: deadline passed: 0 server requests in flight, [1-9][0-9]* open connections")
+shutdown_drain_death(connect_in_drain
+    "evpl_rpc2_client_connect on rpc2 thread [0-9]+ while it is being destroyed"
+    "|still held|deadline passed")
+shutdown_drain_death(attached
+    "rpc2 thread [0-9]+ destroyed with a server still attached"
+    "|still held|deadline passed")
+endif()
 unit_test_rpc2_instance_named(server_inspect STREAM_INPROC)
 unit_test_rpc2_instance_named(builtin_bool STREAM_INPROC)
 unit_test_rpc2_instance_named(rdma_ddp STREAM_INPROC)

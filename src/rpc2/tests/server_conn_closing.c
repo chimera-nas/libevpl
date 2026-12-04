@@ -209,7 +209,7 @@ main(
 
     evpl_rpc2_server_stop(f.server);
     evpl_rpc2_server_detach(f.thread, f.server);
-    evpl_rpc2_thread_destroy(f.thread);
+    evpl_rpc2_thread_destroy(f.thread, 5000);
     evpl_rpc2_server_destroy(f.server);
     evpl_destroy(f.evpl);
 

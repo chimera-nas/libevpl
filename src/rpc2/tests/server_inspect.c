@@ -419,7 +419,7 @@ main(
         evpl_continue(evpl);
     }
 
-    evpl_rpc2_thread_destroy(state.thread);
+    evpl_rpc2_thread_destroy(state.thread, 5000);
     evpl_rpc2_server_destroy(state.server);
     evpl_destroy(evpl);
 

@@ -2087,7 +2087,7 @@ main(
         }
     }
 
-    evpl_rpc2_thread_destroy(g_thread);
+    evpl_rpc2_thread_destroy(g_thread, 5000);
     test_mbt_destroy(evpl);
 
     /* Only now, once no callback can run again, is the call state unreachable. */

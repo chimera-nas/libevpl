@@ -73,12 +73,12 @@ main(void)
     check(count("evpl_rpc2_queue_depth{role=\"client\",thread=\"qdnames\"}") == 1,
           "second context duplicated the client series");
 
-    evpl_rpc2_thread_destroy(a);
+    evpl_rpc2_thread_destroy(a, 5000);
 
     check(count("evpl_rpc2_queue_depth{role=\"server\",thread=\"qdnames\"}") == 1,
           "series dropped while a context still uses it");
 
-    evpl_rpc2_thread_destroy(b);
+    evpl_rpc2_thread_destroy(b, 5000);
 
     check(count("thread=\"qdnames\"") == 0, "series outlived its last context");
 
