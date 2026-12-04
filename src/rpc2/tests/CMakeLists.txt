@@ -373,6 +373,13 @@ if(NOT WIN32)
 # child did not die of SIGABRT) or "no abort".  The abort message is the proof
 # of the abort: a log line of the same words would leave the child waiting for
 # its alarm, which the FAIL line reports.
+#
+# A mode whose abort comes before the drain starts, connect_in_drain and
+# attached, passes extra FAIL alternatives that name the drain's own messages.
+# If the abort it tests were softened to a log line, the drain would still
+# abort on its deadline and the child would still die of SIGABRT; only a
+# message the mode must never print tells the two apart.  The other death
+# modes pass on those messages, so they cannot share the alternatives.
 macro(shutdown_drain_death drain_mode message)
     foreach(protocol STREAM_INPROC DATAGRAM_INPROC)
         unit_test_rpc2_instance_named_args(shutdown_drain_${drain_mode}
@@ -382,7 +389,8 @@ macro(shutdown_drain_death drain_mode message)
             set_tests_properties(libevpl/rpc2/shutdown_drain_${drain_mode}_${protocol}_${mech}
                 PROPERTIES
                 PASS_REGULAR_EXPRESSION "${message}"
-                FAIL_REGULAR_EXPRESSION "still draining|FAIL:|no abort")
+                FAIL_REGULAR_EXPRESSION
+                    "still draining|FAIL:|no abort${ARGN}")
         endforeach()
     endforeach()
 endmacro()
@@ -394,9 +402,11 @@ shutdown_drain_death(zero_held
 shutdown_drain_death(idle_conn
     "rpc2 thread [0-9]+ drain: deadline passed: 0 server requests in flight, [1-9][0-9]* open connections")
 shutdown_drain_death(connect_in_drain
-    "evpl_rpc2_client_connect on rpc2 thread [0-9]+ while it is being destroyed")
+    "evpl_rpc2_client_connect on rpc2 thread [0-9]+ while it is being destroyed"
+    "|still held|deadline passed")
 shutdown_drain_death(attached
-    "rpc2 thread [0-9]+ destroyed with a server still attached")
+    "rpc2 thread [0-9]+ destroyed with a server still attached"
+    "|still held|deadline passed")
 endif()
 unit_test_rpc2_instance_named(server_inspect STREAM_INPROC)
 unit_test_rpc2_instance_named(builtin_bool STREAM_INPROC)
