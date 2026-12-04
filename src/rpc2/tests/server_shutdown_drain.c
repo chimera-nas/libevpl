@@ -19,8 +19,10 @@
  *             or LeakSanitizer error.
  *   deadline  Three held requests are never ended.  Thread destroy is given a
  *             100 ms deadline and aborts with a message naming the thread and
- *             listing the held requests.  No warning is logged first: the
- *             deadline is under five seconds.  A death test.
+ *             listing the held requests.  The test counts the three
+ *             "held request xid" lines of the report, and fails if they are
+ *             not all there.  No warning is logged first: the deadline is
+ *             under five seconds.  A death test.
  *   zero_held Like deadline with a deadline of 0: the timer runs before any
  *             close is processed, so it finds the held requests and aborts.
  *             A death test.
@@ -38,7 +40,9 @@
  *             aborts.  A death test.
  *   warn      On the virtual clock, two held requests are ended 12 s into the
  *             drain, with a 30 s deadline.  One report naming the two is
- *             logged, at 5 s, and not again.
+ *             logged, at 5 s, and not again.  The report lists the two held
+ *             requests, one "held request xid" line each, and the test counts
+ *             them.
  *   nolimit   Like warn, but the deadline is UINT64_MAX, which means no
  *             deadline.  The drain must not abort and still reports once, at
  *             5 s, before the release.
@@ -137,6 +141,7 @@ static struct lc_call         calls[LC_MAX_HELD];
 static struct evpl_timer      release_timer;
 static int                    draining; /* the virtual clock advances */
 static int                    warnings; /* drain warnings logged */
+static int                    held_lines; /* "held request xid" lines logged */
 
 static struct evpl_loop_hooks hooks;
 
@@ -205,6 +210,20 @@ log_probe(
     if (strstr(text, "drain: still draining: 2 server requests in flight")) {
         warnings++;
     }
+
+    if (strstr(text, "drain: held request xid ")) {
+        held_lines++;
+    }
+
+    /* The deadline report lists its three held requests before it aborts.
+     * The abort follows this message, so the check has to be made here; the
+     * FAIL line fails the test even though the child still dies of SIGABRT. */
+    if (mode == MODE_DEADLINE &&
+        strstr(text, "drain: connections or requests still held") &&
+        held_lines != 3) {
+        fprintf(stderr, "FAIL: the deadline report listed %d held requests, "
+                "expected 3\n", held_lines);
+    }
 } /* log_probe */
 
 /* On the virtual clock time moves only when the test moves it: 100 ms for
@@ -237,12 +256,20 @@ release_all(
         evpl_test_abort_if(warnings != 1,
                            "at the release the drain had logged %d warnings, "
                            "expected 1", warnings);
+        evpl_test_abort_if(held_lines != 2,
+                           "at the release the drain had listed %d held "
+                           "requests, expected the 2 of one report",
+                           held_lines);
     }
 
     if (mode == MODE_NOLIMIT_REPEAT) {
         evpl_test_abort_if(warnings != 3,
                            "at the release the drain had logged %d reports, "
                            "expected 3 (5 s, 65 s, 125 s)", warnings);
+        evpl_test_abort_if(held_lines != 6,
+                           "at the release the drain had listed %d held "
+                           "requests, expected 6 (2 in each of 3 reports)",
+                           held_lines);
     }
 
     if (mode == MODE_QUIET) {
@@ -692,6 +719,7 @@ run(void)
             release_ms = 50;
             break;
         case MODE_DEADLINE:
+            evpl_set_log_fn(log_probe, NULL);
             hold_requests(3, 0);
             nheld       = 3;
             deadline_ms = 100;
@@ -803,12 +831,20 @@ run(void)
         evpl_test_abort_if(warnings != 1,
                            "the drain logged %d warnings in all, expected 1",
                            warnings);
+        evpl_test_abort_if(held_lines != 2,
+                           "the drain listed %d held requests in all, "
+                           "expected 2",
+                           held_lines);
     }
 
     if (mode == MODE_NOLIMIT_REPEAT) {
         evpl_test_abort_if(warnings != 3,
                            "the drain logged %d reports in all, expected 3",
                            warnings);
+        evpl_test_abort_if(held_lines != 6,
+                           "the drain listed %d held requests in all, "
+                           "expected 6",
+                           held_lines);
     }
 
     if (mode == MODE_QUIET) {
