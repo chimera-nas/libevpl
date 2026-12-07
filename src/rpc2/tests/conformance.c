@@ -1355,7 +1355,46 @@ struct vers_probe {
     uint32_t vers_low;
     uint32_t vers_high;
     int      accept_stat; /* of an RPC reply carried in an RDMA_MSG, else -1 */
+    uint8_t  rpc[4096];   /* that RPC reply itself, as far as it fits */
+    uint32_t rpc_len;
 };
+
+/* Copy out the bytes of a received message from `skip` on, up to `cap`. */
+static uint32_t
+probe_gather(
+    const struct evpl_iovec *iov,
+    int                      niov,
+    int                      skip,
+    uint8_t                 *out,
+    uint32_t                 cap)
+{
+    uint32_t have = 0;
+    int      i, n;
+
+    for (i = 0; i < niov && have < cap; i++) {
+        const uint8_t *data = evpl_iovec_data(&iov[i]);
+
+        n = evpl_iovec_length(&iov[i]);
+
+        if (skip >= n) {
+            skip -= n;
+            continue;
+        }
+
+        data += skip;
+        n    -= skip;
+        skip  = 0;
+
+        if ((uint32_t) n > cap - have) {
+            n = (int) (cap - have);
+        }
+
+        memcpy(out + have, data, n);
+        have += n;
+    }
+
+    return have;
+} /* probe_gather */
 
 static void
 vers_probe_callback(
@@ -1418,6 +1457,13 @@ vers_probe_callback(
                     get32(flat + hdr_len + 8) == 0) {
                     vp->accept_stat = (int) get32(flat + hdr_len + 20);
                 }
+
+                /* And the whole reply, for a caller that has to read more
+                 * of it than accept_stat: a denial, or a GSS verifier. */
+                vp->rpc_len = probe_gather(notify->recv_msg.iovec,
+                                           notify->recv_msg.niov,
+                                           hdr_len, vp->rpc,
+                                           sizeof(vp->rpc));
             }
         }
 
@@ -2590,6 +2636,14 @@ send_fragment(
     return len ? send_all(evpl, fd, data, len) : 0;
 } /* send_fragment */
 
+static int classify_reply(
+    const uint8_t *buf,
+    uint32_t       want,
+    uint32_t      *out_lo,
+    uint32_t      *out_hi,
+    uint8_t       *results,
+    uint32_t      *results_len);
+
 /*
  * Read one record-marked reply and classify it.  Returns an EXP_ or ACT_ code.
  */
@@ -2606,7 +2660,6 @@ read_outcome_full(
     uint32_t mark, want, off = 0;
     uint64_t deadline = now_ms() + REPLY_TIMEOUT_MS;
     ssize_t  n;
-    uint32_t xid, mtype, rstat, pos;
 
     *out_lo = *out_hi = 0;
 
@@ -2660,6 +2713,27 @@ read_outcome_full(
         }
         off += n;
     }
+
+    return classify_reply(buf, want, out_lo, out_hi, results, results_len);
+} /* read_outcome_full */
+
+/*
+ * Classify one RPC reply, given as the bytes of the message itself.  Returns
+ * an EXP_ or ACT_ code, and hands back the results body of an accepted reply
+ * if the caller asks for it.
+ */
+static int
+classify_reply(
+    const uint8_t *buf,
+    uint32_t       want,
+    uint32_t      *out_lo,
+    uint32_t      *out_hi,
+    uint8_t       *results,
+    uint32_t      *results_len)
+{
+    uint32_t xid, mtype, rstat, pos;
+
+    *out_lo = *out_hi = 0;
 
     if (want < 12) {
         return ACT_MALFORMED;
@@ -2732,7 +2806,7 @@ read_outcome_full(
     }
 
     return ACT_MALFORMED;
-} /* read_outcome */
+} /* classify_reply */
 
 static int
 read_outcome(
@@ -3105,6 +3179,7 @@ build_gss_init_call(
     uint32_t        xid,
     uint32_t        gss_proc,
     const uint32_t *handle,
+    uint32_t        service,
     int             token_mode)
 {
     msg->len = 0;
@@ -3114,7 +3189,7 @@ build_gss_init_call(
     put32(msg, CONF_PROG);
     put32(msg, CONF_VERS);
     put32(msg, 0);                      /* NULL procedure */
-    put_gss_cred(msg, RPCSEC_GSS_VERS_1, gss_proc, 0, GSS_SVC_NONE, handle);
+    put_gss_cred(msg, RPCSEC_GSS_VERS_1, gss_proc, 0, service, handle);
     put32(msg, 0);                      /* verf AUTH_NONE */
     put32(msg, 0);
 
@@ -3167,7 +3242,7 @@ gss_establish(
     for (leg = 0; leg < legs; leg++) {
         build_gss_init_call(&msg, 0x47535331 + leg,
                             leg == 0 ? RPCSEC_GSS_INIT : RPCSEC_GSS_CONT_INIT,
-                            leg == 0 ? NULL : out_handle,
+                            leg == 0 ? NULL : out_handle, GSS_SVC_NONE,
                             INIT_TOKEN_GOOD);
 
         results_len = sizeof(results);
@@ -3664,7 +3739,8 @@ check_priv_reply(
 /*
  * Build an RPCSEC_GSS_DESTROY control message.  RFC 2203 sec 5.4: framed like
  * a data request, but with gss_proc set to DESTROY, NULLPROC in the header and
- * no procedure arguments.
+ * no procedure arguments.  The credential carries the context's service, as a
+ * data request's does.
  */
 static void
 build_gss_destroy_call(
@@ -3672,6 +3748,7 @@ build_gss_destroy_call(
     uint32_t        xid,
     uint32_t        handle,
     uint32_t        seq,
+    uint32_t        service,
     int             gss_verf)
 {
     uint8_t  mic[MIC_MAX];
@@ -3686,7 +3763,7 @@ build_gss_destroy_call(
     put32(msg, CONF_VERS);
     put32(msg, 0);                          /* NULLPROC */
     cred_len = put_gss_cred(msg, RPCSEC_GSS_VERS_1, RPCSEC_GSS_DESTROY,
-                            seq, GSS_SVC_NONE, &handle);
+                            seq, service, &handle);
 
     if (gss_verf) {
         mic_len = mech_mic(msg->data, gss_signed_len(cred_len), mic);
@@ -3698,6 +3775,240 @@ build_gss_destroy_call(
         put32(msg, 0);
     }
 } /* build_gss_destroy_call */
+
+/*
+ * One RPC exchange over a plain RPC-over-RDMA bind: the call goes inline in an
+ * RDMA_MSG with no chunks, the way a client sends any call small enough to,
+ * and the reply is classified exactly as a TCP one would be.  *auth_stat, if
+ * given, receives the auth_stat of a denial.
+ */
+static int
+rdma_exchange(
+    struct evpl       *evpl,
+    struct evpl_bind  *bind,
+    struct vers_probe *vp,
+    struct wirebuf    *msg,
+    uint8_t           *results,
+    uint32_t          *results_len,
+    uint32_t          *auth_stat,
+    const char        *what)
+{
+    struct rdma_msg   hdr;
+    struct evpl_iovec iov, out_iov;
+    uint32_t          lo, hi;
+    int               hdr_len, len, niov, out_niov = 0, outcome;
+
+    memset(&hdr, 0, sizeof(hdr));
+
+    hdr.rdma_xid                       = get32(msg->data);
+    hdr.rdma_vers                      = 1;
+    hdr.rdma_credit                    = 1;
+    hdr.rdma_body.proc                 = RDMA_MSG;
+    hdr.rdma_body.rdma_msg.rdma_reads  = NULL;
+    hdr.rdma_body.rdma_msg.rdma_writes = NULL;
+    hdr.rdma_body.rdma_msg.rdma_reply  = NULL;
+
+    hdr_len = marshall_length_rdma_msg(&hdr);
+    len     = hdr_len + (int) msg->len;
+    niov    = evpl_iovec_alloc(evpl, len, 0, 1, 0, &iov);
+
+    evpl_test_abort_if(niov != 1, "%s: iovec alloc failed", what);
+
+    marshall_rdma_msg(&hdr, &iov, &out_iov, &out_niov, NULL, 0);
+
+    if (out_niov > 0) {
+        evpl_iovec_release(evpl, &out_iov);
+    }
+
+    memcpy((uint8_t *) evpl_iovec_data(&iov) + hdr_len, msg->data, msg->len);
+    evpl_iovec_set_length(&iov, len);
+
+    vp->nmsgs   = 0;
+    vp->rpc_len = 0;
+
+    evpl_sendv(evpl, bind, &iov, 1, len, EVPL_SEND_FLAG_TAKE_REF);
+
+    vers_probe_wait(evpl, vp, what);
+
+    if (!vp->nmsgs) {
+        return EXP_CLOSED;
+    }
+
+    if (vp->rdma_proc != RDMA_MSG) {
+        return ACT_MALFORMED;
+    }
+
+    outcome = classify_reply(vp->rpc, vp->rpc_len, &lo, &hi, results,
+                             results_len);
+
+    if (outcome == EXP_AUTHERROR && auth_stat && vp->rpc_len >= 20) {
+        *auth_stat = get32(vp->rpc + 16);
+    }
+
+    return outcome;
+} /* rdma_exchange */
+
+/*
+ * RPCSEC_GSS integrity and privacy are refused over RPC-over-RDMA.
+ *
+ * rpc2 cannot carry those services on an RDMA transport: a wrapped call
+ * travels whole (RFC 8166 sec 8.2.2.3), so one too large to go inline arrives
+ * as a long call, which the server does not take.  A client that gets a clear
+ * refusal can fall back to a service the transport does carry.  RFC 2203 names
+ * no status for a legal service the server will not carry; the refusal is
+ * AUTH_BADCRED, which sec 5.3.3.3 gives "an illegal service".
+ *
+ * The context itself and the authentication-only service stay available:
+ * context creation fixes no service (RFC 2203 sec 5.2.2), and krb5 needs both.
+ * RDMA only.
+ */
+static void
+check_rdma_gss_service(
+    struct evpl          *evpl,
+    struct evpl_endpoint *endpoint,
+    int                   proto,
+    int                   rdma)
+{
+    static const uint32_t    services[] = {
+        GSS_SVC_NONE, GSS_SVC_INTEGRITY, GSS_SVC_PRIVACY,
+    };
+    static const char *const names[] = {
+        "krb5 call over RDMA", "krb5i call over RDMA", "krb5p call over RDMA",
+    };
+    struct vers_probe        vp;
+    struct evpl_bind        *bind;
+    struct wirebuf           msg;
+    uint8_t                  results[512];
+    uint32_t                 results_len, handle, auth_stat;
+    uint32_t                 xid = 0x47525330;
+    int                      i, outcome, expect;
+
+    if (!rdma) {
+        return;
+    }
+
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+
+    for (i = 0; i < (int) (sizeof(services) / sizeof(services[0])); i++) {
+        /* Authentication alone is carried; the wrapped services are not. */
+        expect = services[i] == GSS_SVC_NONE ? EXP_SUCCESS : EXP_AUTHERROR;
+
+        memset(&vp, 0, sizeof(vp));
+
+        bind = evpl_connect(evpl, proto, NULL, endpoint, vers_probe_callback,
+                            NULL, &vp);
+
+        evpl_test_abort_if(!bind, "%s: failed to connect a plain bind",
+                           names[i]);
+
+        g_connections_opened++;
+
+        /* The handshake: one INIT leg on NULLPROC, as gss_establish does it
+         * over TCP.  Its credential names the service the context is for, as
+         * a client may: creation fixes no service, so it must succeed for
+         * every service, the refused ones included. */
+        build_gss_init_call(&msg, xid++, RPCSEC_GSS_INIT, NULL, services[i],
+                            INIT_TOKEN_GOOD);
+
+        results_len = sizeof(results);
+        outcome     = rdma_exchange(evpl, bind, &vp, &msg, results,
+                                    &results_len, NULL, names[i]);
+
+        evpl_test_abort_if(outcome != EXP_SUCCESS,
+                           "%s: context creation answered %s, expected "
+                           "SUCCESS", names[i], outcome_name(outcome));
+        evpl_test_abort_if(results_len < 8 || get32(results) != 4,
+                           "%s: context creation returned no handle",
+                           names[i]);
+
+        handle = get32(results + 4);
+
+        switch (services[i]) {
+            case GSS_SVC_INTEGRITY:
+                build_gss_integ_call(&msg, xid++, handle, 1, 1, 1, 1);
+                break;
+            case GSS_SVC_PRIVACY:
+                build_gss_priv_call(&msg, xid++, handle, 1, 1, 1, 1);
+                break;
+            default:
+                build_gss_data_call(&msg, xid++, handle, 1, GSS_SVC_NONE, 1, 1);
+                break;
+        } /* switch */
+
+        auth_stat = 0;
+        outcome   = rdma_exchange(evpl, bind, &vp, &msg, NULL, NULL,
+                                  &auth_stat, names[i]);
+
+        evpl_test_abort_if(outcome != expect,
+                           "%s: answered %s, expected %s", names[i],
+                           outcome_name(outcome),
+                           outcome_name(expect));
+
+        /* auth_stat from RFC 5531: AUTH_BADCRED 1 */
+        evpl_test_abort_if(expect == EXP_AUTHERROR && auth_stat != 1,
+                           "%s: denied with auth_stat %u, expected "
+                           "AUTH_BADCRED (1)", names[i], auth_stat);
+
+        if (expect == EXP_AUTHERROR) {
+            /* The refusal comes before the context is looked up: the same
+             * call naming a handle the server never issued is refused for its
+             * service, not reported as RPCSEC_GSS_CTXPROBLEM. */
+            if (services[i] == GSS_SVC_INTEGRITY) {
+                build_gss_integ_call(&msg, xid++, handle + 0x1000, 1, 1, 1, 1);
+            } else {
+                build_gss_priv_call(&msg, xid++, handle + 0x1000, 1, 1, 1, 1);
+            }
+
+            auth_stat = 0;
+            outcome   = rdma_exchange(evpl, bind, &vp, &msg, NULL, NULL,
+                                      &auth_stat, names[i]);
+
+            evpl_test_abort_if(outcome != EXP_AUTHERROR || auth_stat != 1,
+                               "%s: call naming an unknown handle answered %s "
+                               "with auth_stat %u, expected AUTH_BADCRED (1)",
+                               names[i], outcome_name(outcome), auth_stat);
+
+            /* Nor does the refusal touch the context, so it must
+             * leave the context and its sequence window as they were: the
+             * same sequence number is still unused. */
+            build_gss_data_call(&msg, xid++, handle, 1, GSS_SVC_NONE, 1, 1);
+            outcome = rdma_exchange(evpl, bind, &vp, &msg, NULL, NULL, NULL,
+                                    names[i]);
+
+            evpl_test_abort_if(outcome != EXP_SUCCESS,
+                               "%s: krb5 call reusing the refused call's "
+                               "sequence number answered %s, expected SUCCESS",
+                               names[i], outcome_name(outcome));
+
+            /* DESTROY names the context's service in its credential but
+             * carries no arguments, so it is not refused. */
+            build_gss_destroy_call(&msg, xid++, handle, 2, services[i], 1);
+            outcome = rdma_exchange(evpl, bind, &vp, &msg, NULL, NULL, NULL,
+                                    names[i]);
+
+            evpl_test_abort_if(outcome != EXP_SUCCESS,
+                               "%s: DESTROY answered %s, expected SUCCESS",
+                               names[i], outcome_name(outcome));
+
+            /* And the DESTROY took effect. */
+            build_gss_data_call(&msg, xid++, handle, 3, GSS_SVC_NONE, 1, 1);
+            outcome = rdma_exchange(evpl, bind, &vp, &msg, NULL, NULL, NULL,
+                                    names[i]);
+
+            evpl_test_abort_if(outcome != EXP_AUTHERROR,
+                               "%s: call on the destroyed context answered "
+                               "%s, expected AUTH_ERROR", names[i],
+                               outcome_name(outcome));
+        }
+
+        g_results.rdma_error_checks++;
+
+        if (!vp.disconnected) {
+            vers_probe_close(evpl, bind, &vp);
+        }
+    }
+} /* check_rdma_gss_service */
 
 /*
  * Compare one observed outcome against what the model requires and record it.
@@ -3933,6 +4244,7 @@ run_gss_case(
              * exists yet, so whatever the server made to hold one has to be
              * unmade before it answers. */
             build_gss_init_call(&msg, 0x4753534c, RPCSEC_GSS_INIT, NULL,
+                                GSS_SVC_NONE,
                                 c->param == 0 ? INIT_TOKEN_ABSENT
                                               : INIT_TOKEN_OVERRUN);
             return gss_exchange(evpl, fd, &msg, NULL, NULL);
@@ -3941,7 +4253,7 @@ run_gss_case(
             /* A CONTINUE_INIT for a context the server never issued. */
             handle = 0xdeadbeef;
             build_gss_init_call(&msg, 0x4753534d, RPCSEC_GSS_CONT_INIT,
-                                &handle, INIT_TOKEN_GOOD);
+                                &handle, GSS_SVC_NONE, INIT_TOKEN_GOOD);
             return gss_exchange(evpl, fd, &msg, NULL, NULL);
 
         case DEF_GSSCREDTRUNCATED:
@@ -3960,7 +4272,7 @@ run_gss_case(
             evpl_rpc2_set_gss_provider(g_thread, NULL, NULL);
 
             if (c->param == 0) {
-                build_gss_init_call(&msg, 0x47535361, RPCSEC_GSS_INIT, NULL,
+                build_gss_init_call(&msg, 0x47535361, RPCSEC_GSS_INIT, NULL, GSS_SVC_NONE,
                                     INIT_TOKEN_GOOD);
             } else {
                 build_gss_data_call(&msg, 0x47535362, 1, 1, GSS_SVC_NONE,
@@ -4114,7 +4426,7 @@ run_gss_case(
              * context -- which is the opposite of the INIT case, where there
              * is nothing worth keeping. */
             build_gss_init_call(&msg, 0x4753534f, RPCSEC_GSS_CONT_INIT,
-                                &handle, INIT_TOKEN_OVERRUN);
+                                &handle, GSS_SVC_NONE, INIT_TOKEN_OVERRUN);
             return gss_exchange(evpl, fd, &msg, NULL, NULL);
 
         case DEF_GSSVERIFIERNOTGSS:
@@ -4265,7 +4577,7 @@ run_gss_case(
             return gss_classify_silence(evpl, fd, outcome, handle, 5);
 
         case DEF_GSSDESTROYCONTEXT:
-            build_gss_destroy_call(&msg, 0x47535349, handle, 1, 1);
+            build_gss_destroy_call(&msg, 0x47535349, handle, 1, GSS_SVC_NONE, 1);
             outcome = gss_exchange(evpl, fd, &msg, NULL, NULL);
             if (outcome != EXP_SUCCESS) {
                 return outcome;
@@ -4277,7 +4589,7 @@ run_gss_case(
                    ? EXP_SUCCESS : ACT_MALFORMED;
 
         case DEF_GSSDESTROYUNAUTHENTICATED:
-            build_gss_destroy_call(&msg, 0x4753534b, handle, 1, 0);
+            build_gss_destroy_call(&msg, 0x4753534b, handle, 1, GSS_SVC_NONE, 0);
             return gss_exchange(evpl, fd, &msg, NULL, NULL);
 
         default:  /* DEF_GSSSEQREPLAYED */
@@ -4733,6 +5045,7 @@ main(
     check_rdma_version_mismatch(evpl, endpoint, proto, conn->rdma);
     check_rdma_read_failure(evpl, endpoint, proto, conn->rdma);
     check_rdma_reject_with_read_chunk(evpl, endpoint, proto, conn->rdma);
+    check_rdma_gss_service(evpl, endpoint, proto, conn->rdma);
 
     /* On the RDMA transports nothing after this talks to the server, so make
      * one ordinary call to show it is still serving after the probes. */
@@ -4799,7 +5112,7 @@ main(
            g_results.rdma_capable ? "by RDMA" : "inline -- transport reports no RDMA");
     if (g_results.rdma_error_checks) {
         printf(
-            "rdma error:   %d assertions (ERR_CHUNK refusal, connection survives, ERR_VERS range, unreadable Read chunk, reject with a Read chunk)\n",
+            "rdma error:   %d assertions (ERR_CHUNK refusal, connection survives, ERR_VERS range, unreadable Read chunk, reject with a Read chunk, GSS service refusal)\n",
             g_results.rdma_error_checks);
     }
     printf("defect cases: %d run, %d matched spec, %d known divergences, "

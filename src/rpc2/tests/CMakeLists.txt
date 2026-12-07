@@ -108,6 +108,7 @@ macro(unit_test_rpc2_instance_named_args inst_name protocol bin_name)
                  COMMAND ${RPC2_TEST_EXE_${bin_name}} -r ${protocol} -p 0 ${ARGN})
 
         set_tests_properties(${_test} PROPERTIES
+            SKIP_RETURN_CODE 77
             ENVIRONMENT "TEST_FILE=${RPC2_TEST_SRC_${bin_name}};EVPL_TEST_CORE_MECH=${mech};EVPL_TEST_SOCKET_DIR=${EVPL_TEST_SOCKET_DIR}"
             TIMEOUT 30)
     endforeach()
@@ -207,6 +208,15 @@ if(KRB5_GSSAPI_FOUND)
     target_link_directories(evpl_rpc2_client_gss PRIVATE
                             ${KRB5_GSSAPI_LIBRARY_DIRS})
     target_link_libraries(evpl_rpc2_client_gss ${KRB5_GSSAPI_LIBRARIES})
+
+    # The same refusal for a call whose arguments left as a read chunk, which
+    # needs a program with a zero-copy argument.
+    unit_test_rpc2(client_gss_ddp rdma_ddp.x client_gss_ddp.c krb5_local.c)
+    target_include_directories(evpl_rpc2_client_gss_ddp PRIVATE
+                               ${KRB5_GSSAPI_INCLUDE_DIRS})
+    target_link_directories(evpl_rpc2_client_gss_ddp PRIVATE
+                            ${KRB5_GSSAPI_LIBRARY_DIRS})
+    target_link_libraries(evpl_rpc2_client_gss_ddp ${KRB5_GSSAPI_LIBRARIES})
 endif()
 
 # Add test instances for STREAM_SOCKET_TCP
@@ -231,6 +241,57 @@ if(KRB5_GSSAPI_FOUND)
                                  client_gss -s integrity)
     unit_test_rpc2_instance_args(client_gss_privacy STREAM_SOCKET_TCP 8212
                                  client_gss -s privacy)
+
+    # Over RPC-over-RDMA, krb5 is carried and krb5i / krb5p are refused: their
+    # arguments are wrapped, and rpc2 does not carry a wrapped call there, so
+    # creating such a context fails at the caller (-x) and no call is made
+    # under it.  The server side of the same refusal is in the conformance
+    # driver.
+    unit_test_rpc2_instance_args(client_gss_none DATAGRAM_TCP_RDMA 8213
+                                 client_gss -s none)
+    unit_test_rpc2_instance_args(client_gss_integrity DATAGRAM_TCP_RDMA 8214
+                                 client_gss -s integrity -x)
+    unit_test_rpc2_instance_args(client_gss_privacy DATAGRAM_TCP_RDMA 8215
+                                 client_gss -s privacy -x)
+    unit_test_rpc2_instance_named_args(client_gss_none DATAGRAM_INPROC
+                                       client_gss -s none)
+    unit_test_rpc2_instance_named_args(client_gss_integrity DATAGRAM_INPROC
+                                       client_gss -s integrity -x)
+    unit_test_rpc2_instance_named_args(client_gss_privacy DATAGRAM_INPROC
+                                       client_gss -s privacy -x)
+
+    # A context made on one connection can be named in a call on another.
+    # Made over a stream transport, where krb5i / krb5p are carried, and named
+    # on an RPC-over-RDMA connection, where they are not, the call is refused
+    # before it is sent and completed with EVPL_RPC2_REPLY_NOT_SENT.  -o names
+    # the second transport; over TCP it listens on the port after -p.
+    unit_test_rpc2_instance_args(client_gss_integrity_other DATAGRAM_TCP_RDMA
+                                 8216 client_gss -s integrity
+                                 -o STREAM_SOCKET_TCP)
+    unit_test_rpc2_instance_args(client_gss_privacy_other DATAGRAM_TCP_RDMA
+                                 8218 client_gss -s privacy
+                                 -o STREAM_SOCKET_TCP)
+    unit_test_rpc2_instance_named_args(client_gss_integrity_other
+                                       DATAGRAM_INPROC client_gss -s integrity
+                                       -o STREAM_INPROC)
+    unit_test_rpc2_instance_named_args(client_gss_privacy_other
+                                       DATAGRAM_INPROC client_gss -s privacy
+                                       -o STREAM_INPROC)
+
+    # And when the refused call carries a read chunk, the caller's buffer is
+    # consumed exactly as a sent call consumes it.
+    unit_test_rpc2_instance_args(client_gss_integrity_ddp DATAGRAM_TCP_RDMA
+                                 8220 client_gss_ddp -s integrity
+                                 -o STREAM_SOCKET_TCP)
+    unit_test_rpc2_instance_args(client_gss_privacy_ddp DATAGRAM_TCP_RDMA
+                                 8222 client_gss_ddp -s privacy
+                                 -o STREAM_SOCKET_TCP)
+    unit_test_rpc2_instance_named_args(client_gss_integrity_ddp
+                                       DATAGRAM_INPROC client_gss_ddp
+                                       -s integrity -o STREAM_INPROC)
+    unit_test_rpc2_instance_named_args(client_gss_privacy_ddp
+                                       DATAGRAM_INPROC client_gss_ddp
+                                       -s privacy -o STREAM_INPROC)
 endif()
 
 # Add test instances for DATAGRAM_TCP_RDMA
