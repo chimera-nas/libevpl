@@ -866,6 +866,231 @@ test_cap_with_no_idle_context_refuses_init(void)
 } /* test_cap_with_no_idle_context_refuses_init */
 
 /*
+ * At the cap with the longest-idle context past the eviction floor, an INIT
+ * whose token does not authenticate must evict nothing: eviction waits for a
+ * successful accept.  token_mode and accept_mode select how the INIT fails.
+ */
+static void
+reap_failed_init_at_cap_evicts_nothing(
+    int token_mode,
+    int accept_mode)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   h[4], extra;
+    int                        i, outcome;
+
+    reap_require_empty_table();
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    reap_limits(3600, 4, 1);                       /* cap 4, evict floor 1 s */
+
+    for (i = 0; i < 4; i++) {
+        reap_establish(&h[i]);
+    }
+    reap_sleep_ms(1300);                           /* every context is past the floor */
+
+    gss_stub_set_behaviour(accept_mode, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_rpc2_gss_get_stats(&s0);
+    outcome = reap_init_leg(g_fd, 0, NULL, token_mode, &extra);
+    evpl_rpc2_gss_get_stats(&s1);
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                       "failing INIT must answer CTXPROBLEM, got %d", outcome);
+    evpl_test_abort_if(s1.refused != s0.refused,
+                       "failing INIT was refused at admission: %llu -> %llu",
+                       (unsigned long long) s0.refused,
+                       (unsigned long long) s1.refused);
+    evpl_test_abort_if(s1.evicted != s0.evicted,
+                       "failing INIT evicted a context: %llu -> %llu",
+                       (unsigned long long) s0.evicted,
+                       (unsigned long long) s1.evicted);
+    evpl_test_abort_if(s1.live != 4, "live %llu, expected 4",
+                       (unsigned long long) s1.live);
+    for (i = 0; i < 4; i++) {
+        evpl_test_abort_if(reap_data_call(h[i], 1) != OUT_SUCCESS,
+                           "existing context %d must keep working", i);
+        reap_destroy(h[i], 2);
+    }
+    reap_limits(0, 0, 0);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != 0, "cleanup left %llu contexts",
+                       (unsigned long long) s1.live);
+} /* reap_failed_init_at_cap_evicts_nothing */
+
+static void
+test_bad_token_init_at_cap_evicts_nothing(void)
+{
+    reap_failed_init_at_cap_evicts_nothing(TOKEN_BAD, GSS_STUB_ACCEPT_COMPLETE);
+} /* test_bad_token_init_at_cap_evicts_nothing */
+
+static void
+test_failed_accept_init_at_cap_evicts_nothing(void)
+{
+    reap_failed_init_at_cap_evicts_nothing(TOKEN_GOOD, GSS_STUB_ACCEPT_FAIL);
+} /* test_failed_accept_init_at_cap_evicts_nothing */
+
+/*
+ * A first leg that asks for another (continue-needed) has been accepted by the
+ * provider, so it evicts at the cap just as a completing INIT does; the
+ * CONTINUE_INIT that finishes it evicts nothing more.
+ */
+static void
+test_continue_needed_init_at_cap_evicts_once(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   h[4], extra;
+    int                        i, outcome;
+
+    reap_require_empty_table();
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    reap_limits(3600, 4, 1);                       /* cap 4, evict floor 1 s */
+
+    for (i = 0; i < 4; i++) {
+        reap_establish(&h[i]);
+    }
+    reap_sleep_ms(1300);                           /* every context is past the floor */
+
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_CONTINUE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_rpc2_gss_get_stats(&s0);
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &extra);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(outcome != OUT_SUCCESS,
+                       "continue-needed INIT failed: outcome %d", outcome);
+    evpl_test_abort_if(s1.evicted != s0.evicted + 1,
+                       "continue-needed INIT must evict: %llu -> %llu",
+                       (unsigned long long) s0.evicted,
+                       (unsigned long long) s1.evicted);
+    /* The half-built context holds a slot, so the table stays at the cap. */
+    evpl_test_abort_if(s1.live != 4, "live %llu, expected 4 at the cap",
+                       (unsigned long long) s1.live);
+
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    s0      = s1;
+    outcome = reap_init_leg(g_fd, 1, &extra, TOKEN_GOOD, NULL);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(outcome != OUT_SUCCESS,
+                       "CONTINUE_INIT failed: outcome %d", outcome);
+    evpl_test_abort_if(s1.evicted != s0.evicted,
+                       "CONTINUE_INIT evicted a context: %llu -> %llu",
+                       (unsigned long long) s0.evicted,
+                       (unsigned long long) s1.evicted);
+    evpl_test_abort_if(s1.live != 4, "live %llu, expected 4",
+                       (unsigned long long) s1.live);
+
+    evpl_test_abort_if(reap_data_call(h[0], 1) != OUT_CTXPROBLEM,
+                       "the longest-idle context must be the one evicted");
+    for (i = 1; i < 4; i++) {
+        reap_destroy(h[i], 1);
+    }
+    reap_destroy(extra, 1);
+    reap_limits(0, 0, 0);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != 0, "cleanup left %llu contexts",
+                       (unsigned long long) s1.live);
+} /* test_continue_needed_init_at_cap_evicts_once */
+
+/* Cap 1: one idle context is replaced; a fresh one blocks the INIT. */
+static void
+test_cap_of_one(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   h0, h1, extra;
+    int                        outcome;
+
+    reap_require_empty_table();
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    reap_limits(3600, 1, 1);                       /* cap 1, evict floor 1 s */
+
+    reap_establish(&h0);
+    reap_sleep_ms(1300);                           /* h0 is past the floor */
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_establish(&h1);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.evicted != s0.evicted + 1,
+                       "idle context not evicted: %llu -> %llu",
+                       (unsigned long long) s0.evicted,
+                       (unsigned long long) s1.evicted);
+    evpl_test_abort_if(s1.refused != s0.refused, "INIT was refused");
+    evpl_test_abort_if(s1.live != 1, "live %llu, expected 1",
+                       (unsigned long long) s1.live);
+    evpl_test_abort_if(reap_data_call(h0, 1) != OUT_CTXPROBLEM,
+                       "the idle context must be the one evicted");
+
+    /* h1 was created moments ago, well under the 1 s floor. */
+    evpl_rpc2_gss_get_stats(&s0);
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &extra);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                       "INIT over a fresh context must answer CTXPROBLEM, "
+                       "got %d", outcome);
+    evpl_test_abort_if(s1.refused != s0.refused + 1,
+                       "refusal not counted: %llu -> %llu",
+                       (unsigned long long) s0.refused,
+                       (unsigned long long) s1.refused);
+    evpl_test_abort_if(s1.evicted != s0.evicted, "a fresh context was evicted");
+    evpl_test_abort_if(s1.live != 1, "live %llu, expected 1",
+                       (unsigned long long) s1.live);
+
+    evpl_test_abort_if(reap_data_call(h1, 1) != OUT_SUCCESS,
+                       "the fresh context must keep working");
+    reap_destroy(h1, 2);
+    reap_limits(0, 0, 0);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != 0, "cleanup left %llu contexts",
+                       (unsigned long long) s1.live);
+} /* test_cap_of_one */
+
+/*
+ * CONTINUE_INIT names a handle the peer chooses, so a failing one must not be
+ * able to tear down an established context that belongs to someone else.
+ */
+static void
+reap_continue_init_spares_established(
+    int token_mode,
+    int accept_mode)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   handle;
+    int                        outcome;
+
+    reap_establish(&handle);
+    gss_stub_set_behaviour(accept_mode, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_rpc2_gss_get_stats(&s0);
+    outcome = reap_init_leg(g_fd, 1, &handle, token_mode, NULL);
+    evpl_rpc2_gss_get_stats(&s1);
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                       "CONTINUE_INIT on an established context must answer "
+                       "CTXPROBLEM, got %d", outcome);
+    evpl_test_abort_if(s1.live != s0.live,
+                       "CONTINUE_INIT changed the table: %llu -> %llu",
+                       (unsigned long long) s0.live,
+                       (unsigned long long) s1.live);
+    evpl_test_abort_if(reap_data_call(handle, 1) != OUT_SUCCESS,
+                       "established context was torn down by CONTINUE_INIT");
+    reap_destroy(handle, 2);
+} /* reap_continue_init_spares_established */
+
+static void
+test_continue_init_bad_token_spares_established_context(void)
+{
+    reap_continue_init_spares_established(TOKEN_BAD, GSS_STUB_ACCEPT_COMPLETE);
+} /* test_continue_init_bad_token_spares_established_context */
+
+static void
+test_continue_init_failed_accept_spares_established_context(void)
+{
+    reap_continue_init_spares_established(TOKEN_GOOD, GSS_STUB_ACCEPT_FAIL);
+} /* test_continue_init_failed_accept_spares_established_context */
+
+/*
  * A krb5i call is held by the server while its context is reaped; the reply
  * then looks the context up by handle, finds nothing, and must fail the wrap
  * without touching freed memory.  Under ASan this is the substance of the test.
@@ -1107,10 +1332,22 @@ static const struct reap_test reap_tests[] = {
       test_cap_evicts_longest_idle },
     { "cap_with_no_idle_context_refuses_init",
       test_cap_with_no_idle_context_refuses_init },
+    { "bad_token_init_at_cap_evicts_nothing",
+      test_bad_token_init_at_cap_evicts_nothing },
+    { "failed_accept_init_at_cap_evicts_nothing",
+      test_failed_accept_init_at_cap_evicts_nothing },
+    { "continue_needed_init_at_cap_evicts_once",
+      test_continue_needed_init_at_cap_evicts_once },
+    { "cap_of_one",
+      test_cap_of_one },
     { "stats_live_counts_established_context",
       test_stats_live_counts_established_context },
     { "failed_continue_init_leaves_table_unchanged",
       test_failed_continue_init_leaves_table_unchanged },
+    { "continue_init_bad_token_spares_established_context",
+      test_continue_init_bad_token_spares_established_context },
+    { "continue_init_failed_accept_spares_established_context",
+      test_continue_init_failed_accept_spares_established_context },
     { "expired_context_is_reaped_and_new_init_works",
       test_expired_context_is_reaped_and_new_init_works },
     { "expired_context_is_refused_on_contact",

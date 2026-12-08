@@ -271,6 +271,8 @@ evpl_rpc2_set_gss_provider(
 /*
  * Bounds on the server-side context table.  The table is process-global, so
  * these apply to every rpc2 thread.  A zero field selects its default.
+ * The cap bounds growth; it does not shrink an existing table.  Lowering it
+ * below the live count takes effect as contexts leave.
  */
 struct evpl_rpc2_gss_limits {
     uint32_t idle_s;            /* reap a context unused this long */

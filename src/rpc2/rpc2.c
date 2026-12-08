@@ -1844,13 +1844,18 @@ evpl_rpc2_gss_sweep(
 } /* evpl_rpc2_gss_sweep */
 
 /*
- * Make room for one more context.  Caller holds evpl_rpc2_gss_lock.  At the
- * cap the least recently used context is evicted, but only if it has been idle
- * at least the eviction floor: an active context is never evicted.  Returns 0
- * when there is room, -1 when the INIT must be refused.
+ * Admission check for a new context, made before the token is parsed.  Caller
+ * holds evpl_rpc2_gss_lock.  Below the cap there is nothing to do.  At the cap
+ * the INIT may go on only if the least recently used context has been idle at
+ * least the eviction floor (an active context is never evicted); otherwise it
+ * is refused.  Nothing is evicted here: that waits until the provider has
+ * accepted a leg (evpl_rpc2_gss_evict_over_cap), which a bad token or a failed
+ * accept never reaches.  Known gap: a first leg that returns continue-needed
+ * counts as accepted, so a mechanism that does so without authenticating the
+ * peer can still evict an idle context.  Returns 0 to go on, -1 to refuse.
  */
 static int
-evpl_rpc2_gss_make_room(struct evpl_rpc2_thread *thread)
+evpl_rpc2_gss_admit(void)
 {
     struct evpl_rpc2_gss_context *oldest;
     uint64_t                      floor;
@@ -1863,14 +1868,37 @@ evpl_rpc2_gss_make_room(struct evpl_rpc2_thread *thread)
     floor  = (uint64_t) evpl_rpc2_gss_limits.evict_min_idle_s * 1000000000ull;
 
     if (oldest && evpl_rpc2_gss_now_ns() - oldest->last_used_ns >= floor) {
-        evpl_rpc2_gss_stats_g.evicted++;
-        evpl_rpc2_gss_ctx_destroy(thread, oldest);
         return 0;
     }
 
     evpl_rpc2_gss_stats_g.refused++;
     return -1;
-} /* evpl_rpc2_gss_make_room */
+} /* evpl_rpc2_gss_admit */
+
+/*
+ * Called once accept_sec_context has returned success for a new INIT, whether
+ * the leg completed or asked for another (continue-needed); a failed accept
+ * never gets here.  The new context is already in the table, so it may hold
+ * cap plus one; evict the
+ * least recently used context to bring it back.  The new context sits at the
+ * most-recently-used end, so it is never the one evicted.  Caller holds
+ * evpl_rpc2_gss_lock, so no other thread sees the table over the cap.
+ */
+static void
+evpl_rpc2_gss_evict_over_cap(
+    struct evpl_rpc2_thread      *thread,
+    struct evpl_rpc2_gss_context *fresh)
+{
+    struct evpl_rpc2_gss_context *oldest = evpl_rpc2_gss_lru;
+
+    if (HASH_CNT(hh, evpl_rpc2_gss_table) <= evpl_rpc2_gss_limits.max_contexts) {
+        return;
+    }
+    if (oldest && oldest != fresh) {
+        evpl_rpc2_gss_stats_g.evicted++;
+        evpl_rpc2_gss_ctx_destroy(thread, oldest);
+    }
+} /* evpl_rpc2_gss_evict_over_cap */
 
 /*
  * Connection teardown does NOT reap GSS contexts.  RPCSEC_GSS context handles
@@ -2536,7 +2564,7 @@ evpl_rpc2_gss_handle_init(
     /* INIT starts a new context; CONTINUE_INIT resumes an existing one. */
     if (cred->proc == RPCSEC_GSS_INIT) {
         evpl_rpc2_gss_sweep(thread, EVPL_RPC2_GSS_INIT_SWEEP);
-        if (evpl_rpc2_gss_make_room(thread)) {
+        if (evpl_rpc2_gss_admit()) {
             evpl_mutex_unlock(&evpl_rpc2_gss_lock);
             evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
             return;
@@ -2549,7 +2577,11 @@ evpl_rpc2_gss_handle_init(
             memcpy(&handle, cred->handle, sizeof(handle));
         }
         ctx = evpl_rpc2_gss_ctx_lookup(handle);
-        if (!ctx) {
+
+        /* The handle is the peer's to name.  Only a context still in its
+         * handshake can be continued, and so destroyed by a failed leg; an
+         * established one is left alone. */
+        if (!ctx || ctx->established) {
             evpl_mutex_unlock(&evpl_rpc2_gss_lock);
             evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
             return;
@@ -2592,6 +2624,10 @@ evpl_rpc2_gss_handle_init(
         evpl_mutex_unlock(&evpl_rpc2_gss_lock);
         evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
         return;
+    }
+
+    if (cred->proc == RPCSEC_GSS_INIT) {
+        evpl_rpc2_gss_evict_over_cap(thread, ctx);
     }
 
     if (complete) {
