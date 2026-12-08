@@ -168,10 +168,10 @@ main(
 {
     static struct evpl_deferral deferrals[N];
     static struct evpl_timer    timers[N];
-    struct evpl_timer           oneshot;
+    static struct evpl_timer    oneshot;
     static struct evpl_poll    *polls[N];
     static struct evpl_poll    *sorted[N];
-    struct evpl_deferral        nudge;
+    static struct evpl_deferral nudge;
     struct evpl                *evpl;
     int                         i, pass, dup = 0;
 
