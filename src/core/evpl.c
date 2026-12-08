@@ -1383,7 +1383,7 @@ evpl_destroy(struct evpl *evpl)
     evpl_free(evpl->active_deferrals);
     evpl_free(evpl->timers);
 
-    for (int i = 0; i < evpl->max_poll; ++i) {
+    for (i = 0; i < evpl->max_poll; ++i) {
         evpl_free(evpl->poll[i]);
     }
     evpl_free(evpl->poll);

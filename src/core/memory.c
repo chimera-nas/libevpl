@@ -63,7 +63,7 @@ evpl_realloc(
     void                   *result;
 
     if (!p) {
-        return evpl_malloc(n);
+        return evpl_allocate(n, 16);   /* not evpl_malloc(): it takes 32 bits */
     }
     if (!n) {
         evpl_free(p); return NULL;
