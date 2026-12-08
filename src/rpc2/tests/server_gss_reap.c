@@ -53,6 +53,7 @@
 #define RPCSEC_GSS_CONT_INIT 2
 #define RPCSEC_GSS_DESTROY   3
 #define GSS_SVC_NONE         1
+#define GSS_SVC_INTEGRITY    2
 
 #define MIC_MAX              64
 #define REPLY_TIMEOUT_MS     5000
@@ -68,13 +69,17 @@
 
 #define AUTH_STAT_CTXPROBLEM 14
 
-static enum evpl_protocol_id    proto = EVPL_STREAM_SOCKET_TCP;
-static int                      port  = 8230;
+static enum evpl_protocol_id      proto = EVPL_STREAM_SOCKET_TCP;
+static int                        port  = 8230;
 
-static struct evpl             *g_evpl;
-static struct evpl_rpc2_thread *g_thread;
-static test_socket_t            g_fd  = TEST_INVALID_SOCKET;
-static uint32_t                 g_xid = 0x52454150;
+static struct evpl               *g_evpl;
+static struct evpl_rpc2_thread   *g_thread;
+static test_socket_t              g_fd  = TEST_INVALID_SOCKET;
+static uint32_t                   g_xid = 0x52454150;
+static struct HELLO_V1           *g_prog;
+static struct evpl_rpc2_encoding *g_held;       /* the GREET the server holds */
+
+#define GREET_HOLD_ID 9
 
 struct wirebuf {
     uint8_t  data[4096];
@@ -225,21 +230,14 @@ recv_all(
     return 0;
 } /* recv_all */
 
-/*
- * Send one call and classify the reply.  `results` receives the accepted
- * reply's results body when given.
- */
+/* Send one call without waiting for the reply. */
 static int
-reap_exchange(
+reap_send_call(
     test_socket_t   fd,
-    struct wirebuf *msg,
-    uint8_t        *results,
-    uint32_t       *results_len)
+    struct wirebuf *msg)
 {
-    uint8_t  hdr[4], buf[4096];
+    uint8_t  hdr[4];
     uint32_t m = 0x80000000u | msg->len;
-    uint32_t mark, want, pos, verf_len;
-    int      rc;
 
     hdr[0] = (uint8_t) (m >> 24);
     hdr[1] = (uint8_t) (m >> 16);
@@ -247,8 +245,24 @@ reap_exchange(
     hdr[3] = (uint8_t) m;
 
     if (send_all(fd, hdr, 4) || send_all(fd, msg->data, msg->len)) {
-        return OUT_MALFORMED;
+        return -1;
     }
+    return 0;
+} /* reap_send_call */
+
+/*
+ * Read one reply and classify it.  `results` receives the accepted reply's
+ * results body when given.
+ */
+static int
+reap_recv_reply(
+    test_socket_t fd,
+    uint8_t      *results,
+    uint32_t     *results_len)
+{
+    uint8_t  buf[4096];
+    uint32_t mark, want, pos, verf_len;
+    int      rc;
 
     rc = recv_all(fd, buf, 4);
     if (rc) {
@@ -299,6 +313,20 @@ reap_exchange(
         *results_len = avail;
     }
     return OUT_SUCCESS;
+} /* reap_recv_reply */
+
+/* Send one call and classify the reply. */
+static int
+reap_exchange(
+    test_socket_t   fd,
+    struct wirebuf *msg,
+    uint8_t        *results,
+    uint32_t       *results_len)
+{
+    if (reap_send_call(fd, msg)) {
+        return OUT_MALFORMED;
+    }
+    return reap_recv_reply(fd, results, results_len);
 } /* reap_exchange */
 
 /* ------------------------------------------------------------------ *
@@ -310,6 +338,7 @@ put_gss_cred(
     struct wirebuf *b,
     uint32_t        gss_proc,
     uint32_t        seq,
+    uint32_t        service,
     const uint32_t *handle)
 {
     uint32_t body_len = 4 * 4 + 4 + (handle ? 4 : 0);
@@ -319,7 +348,7 @@ put_gss_cred(
     put32(b, RPCSEC_GSS_VERS_1);
     put32(b, gss_proc);
     put32(b, seq);
-    put32(b, GSS_SVC_NONE);
+    put32(b, service);
     if (handle) {
         put32(b, 4);
         put32(b, *handle);
@@ -347,7 +376,7 @@ build_init_call(
     put32(msg, HELLO_PROG_NUMBER);
     put32(msg, HELLO_VERS_NUMBER);
     put32(msg, 0);                      /* NULL procedure */
-    put_gss_cred(msg, gss_proc, 0, handle);
+    put_gss_cred(msg, gss_proc, 0, GSS_SVC_NONE, handle);
     put32(msg, 0);                      /* verf AUTH_NONE */
     put32(msg, 0);
 
@@ -379,7 +408,7 @@ build_gss_call(
     put32(msg, HELLO_PROG_NUMBER);
     put32(msg, HELLO_VERS_NUMBER);
     put32(msg, 0);                      /* NULL procedure */
-    cred_len = put_gss_cred(msg, gss_proc, seq, &handle);
+    cred_len = put_gss_cred(msg, gss_proc, seq, GSS_SVC_NONE, &handle);
 
     /* The signed range is the header through the credential. */
     gss_stub_mic(msg->data, 24 + 8 + ((cred_len + 3) & ~3u), mic);
@@ -387,6 +416,50 @@ build_gss_call(
     put32(msg, GSS_STUB_MIC_LEN);
     put_bytes(msg, mic, GSS_STUB_MIC_LEN);
 } /* build_gss_call */
+
+/* A krb5i GREET call (procedure 1) carrying `id`, as rpc_gss_integ_data:
+ * databody = seq || Hello{id, "hi"}, then the databody's MIC. */
+static void
+build_integ_greet(
+    struct wirebuf *msg,
+    uint32_t        handle,
+    uint32_t        seq,
+    uint32_t        id)
+{
+    uint8_t  mic[GSS_STUB_MIC_LEN], databody[16];
+    uint32_t cred_len;
+
+    msg->len = 0;
+    put32(msg, g_xid++);
+    put32(msg, 0);                      /* CALL */
+    put32(msg, 2);
+    put32(msg, HELLO_PROG_NUMBER);
+    put32(msg, HELLO_VERS_NUMBER);
+    put32(msg, 1);                      /* GREET */
+    cred_len = put_gss_cred(msg, RPCSEC_GSS_DATA, seq, GSS_SVC_INTEGRITY,
+                            &handle);
+
+    gss_stub_mic(msg->data, 24 + 8 + ((cred_len + 3) & ~3u), mic);
+    put32(msg, RPCSEC_GSS_FLAVOR);
+    put32(msg, GSS_STUB_MIC_LEN);
+    put_bytes(msg, mic, GSS_STUB_MIC_LEN);
+
+    {
+        struct wirebuf db = { .len = 0 };
+
+        put32(&db, seq);
+        put32(&db, id);
+        put32(&db, 2);
+        put_bytes(&db, "hi", 2);
+        evpl_test_abort_if(db.len != sizeof(databody), "databody size");
+        memcpy(databody, db.data, db.len);
+    }
+    gss_stub_mic(databody, sizeof(databody), mic);
+    put32(msg, sizeof(databody));
+    put_bytes(msg, databody, sizeof(databody));
+    put32(msg, GSS_STUB_MIC_LEN);
+    put_bytes(msg, mic, GSS_STUB_MIC_LEN);
+} /* build_integ_greet */
 
 /*
  * One INIT or CONTINUE_INIT exchange.  leg 0 is INIT; leg 1 is CONTINUE_INIT
@@ -473,6 +546,34 @@ reap_limits(
 
     evpl_rpc2_gss_set_limits(&limits);
 } /* reap_limits */
+
+/*
+ * Empty the table: every context idles out under a 1 s timeout, and each INIT
+ * sweeps a bounded number, so INIT-and-DESTROY until nothing is left.  Leaves
+ * default limits and an indefinite stub lifetime.
+ */
+static void
+reap_purge(void)
+{
+    struct evpl_rpc2_gss_stats st = { 0 };
+    uint32_t                   h;
+    int                        i;
+
+    reap_limits(1, 0, 0);
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+    reap_sleep_ms(1100);
+    for (i = 0; i < 1000; i++) {
+        reap_establish(&h);
+        reap_destroy(h, 1);
+        evpl_rpc2_gss_get_stats(&st);
+        if (st.live == 0) {
+            break;
+        }
+    }
+    evpl_test_abort_if(st.live != 0, "purge left %llu contexts",
+                       (unsigned long long) st.live);
+    reap_limits(0, 0, 0);
+} /* reap_purge */
 
 /* ------------------------------------------------------------------ *
 * Tests
@@ -764,6 +865,236 @@ test_cap_with_no_idle_context_refuses_init(void)
                        (unsigned long long) s1.live);
 } /* test_cap_with_no_idle_context_refuses_init */
 
+/*
+ * A krb5i call is held by the server while its context is reaped; the reply
+ * then looks the context up by handle, finds nothing, and must fail the wrap
+ * without touching freed memory.  Under ASan this is the substance of the test.
+ */
+static void
+test_reap_while_reply_pending_fails_cleanly(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    struct wirebuf             msg;
+    struct Hello               reply;
+    uint32_t                   h1, h2;
+    uint8_t                    results[64];
+    uint32_t                   results_len = sizeof(results);
+    int                        rc;
+
+    /* Start from an empty table so the sweep's reach (16 per INIT) cannot
+     * leave the context under test unreached. */
+    reap_purge();
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&h1);
+
+    build_integ_greet(&msg, h1, 1, GREET_HOLD_ID);
+    evpl_test_abort_if(reap_send_call(g_fd, &msg), "send of the GREET failed");
+    {
+        uint64_t deadline = now_ms() + REPLY_TIMEOUT_MS;
+
+        while (!g_held) {
+            test_mbt_continue(g_evpl);
+            evpl_test_abort_if(now_ms() > deadline,
+                               "the server never took the call");
+        }
+    }
+
+    /* The call is in flight.  Let its context idle out and sweep it. */
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_sleep_ms(1300);
+    reap_establish(&h2);                           /* INIT sweeps first */
+    evpl_rpc2_gss_get_stats(&s1);
+    /* Leftovers from earlier tests idle out too, so "at least one". */
+    evpl_test_abort_if(s1.reaped_idle < s0.reaped_idle + 1,
+                       "the in-flight call's context was not reaped");
+
+    /* Release the reply: it names a context that no longer exists. */
+    reply.id = GREET_HOLD_ID;
+    xdr_set_str_static(&reply, greeting, "late", 4);
+    rc     = g_prog->send_reply_GREET(g_evpl, NULL, &reply, g_held);
+    g_held = NULL;
+    evpl_test_abort_if(rc, "send_reply_GREET failed: %d", rc);
+
+    /* The wrap failed, so the reply went out unwrapped: just the Hello body,
+     * id (4) + string length (4) + "late" (4) = 12 bytes, with no sequence
+     * number or MIC around it. */
+    rc = reap_recv_reply(g_fd, results, &results_len);
+    evpl_test_abort_if(rc != OUT_SUCCESS, "late reply: outcome %d", rc);
+    evpl_test_abort_if(results_len != 12,
+                       "late reply body is %u bytes, expected 12 (unwrapped)",
+                       results_len);
+
+    evpl_test_abort_if(reap_data_call(h1, 2) != OUT_CTXPROBLEM,
+                       "a retry on the reaped handle must answer CTXPROBLEM");
+    evpl_test_abort_if(reap_data_call(h2, 1) != OUT_SUCCESS,
+                       "a new context must work");
+    reap_destroy(h2, 2);
+    reap_limits(0, 0, 0);
+} /* test_reap_while_reply_pending_fails_cleanly */
+
+#define RENEWALS      1000
+#define RENEWAL_BATCH 50          /* INITs between pauses; below the cap of 64 */
+#define RENEWAL_CAP   64
+
+static void
+test_table_bounded_across_1000_renewals(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint64_t                   established = 0, destroyed = 0;
+    uint32_t                   h, hl;
+    uint32_t                   long_seq = 1;
+    int                        i;
+
+    /* A context that never expires, kept at the head of the age list and
+    * touched every batch, so a sweep that restarts at the head each pass
+    * (no cursor) examines only it and starves.  The idle timeout is 2 s so
+    * the touch, a batch plus the 1.05 s pause earlier, keeps it live. */
+    reap_purge();
+    reap_limits(2, RENEWAL_CAP, 1);
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&hl);
+    gss_stub_set_lifetime(1);
+    evpl_rpc2_gss_get_stats(&s0);
+
+    for (i = 0; i < RENEWALS; i++) {
+        reap_establish(&h);
+        established++;
+        evpl_rpc2_gss_get_stats(&s1);
+        evpl_test_abort_if(s1.live > RENEWAL_CAP,
+                           "live %llu exceeds the cap at renewal %d",
+                           (unsigned long long) s1.live, i);
+        if (i % 10 == 9) {
+            struct wirebuf dm;
+            int            outcome;
+
+            build_gss_call(&dm, RPCSEC_GSS_DESTROY, h, 1);
+            outcome = reap_exchange(g_fd, &dm, NULL, NULL);
+            if (outcome == OUT_SUCCESS) {
+                destroyed++;
+            } else {
+                /* Expired between INIT and DESTROY: the server reaped it on
+                 * contact and counted it in reaped_expired already. */
+                evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                                   "DESTROY failed: outcome %d", outcome);
+            }
+        }
+        if (i % RENEWAL_BATCH == RENEWAL_BATCH - 1) {
+            evpl_test_abort_if(reap_data_call(hl, long_seq++) != OUT_SUCCESS,
+                               "the long-lived context was lost");
+            reap_sleep_ms(1050);
+        }
+    }
+
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.refused != s0.refused, "an INIT was refused");
+
+    /* The table is bounded by reaping, not by the cap: nothing is evicted. */
+    evpl_test_abort_if(s1.evicted != s0.evicted,
+                       "eviction was needed: %llu",
+                       (unsigned long long) (s1.evicted - s0.evicted));
+    /* Every context but the long-lived one is either live at the end (at most
+     * RENEWAL_CAP, which includes the long-lived one), destroyed by the test,
+     * or reaped.  So reaped >= RENEWALS - destroyed - RENEWAL_CAP. */
+    evpl_test_abort_if(
+        (s1.reaped_expired - s0.reaped_expired) +
+        (s1.reaped_idle - s0.reaped_idle) <
+        (uint64_t) RENEWALS - destroyed - RENEWAL_CAP,
+        "too few contexts reaped: expired +%llu idle +%llu destroyed %llu",
+        (unsigned long long) (s1.reaped_expired - s0.reaped_expired),
+        (unsigned long long) (s1.reaped_idle - s0.reaped_idle),
+        (unsigned long long) destroyed);
+    evpl_test_abort_if(
+        s0.live + established !=
+        s1.live + (s1.reaped_expired - s0.reaped_expired) +
+        (s1.reaped_idle - s0.reaped_idle) + (s1.evicted - s0.evicted) +
+        destroyed,
+        "accounting broken: live %llu->%llu established %llu destroyed %llu "
+        "expired +%llu idle +%llu evicted +%llu",
+        (unsigned long long) s0.live, (unsigned long long) s1.live,
+        (unsigned long long) established, (unsigned long long) destroyed,
+        (unsigned long long) (s1.reaped_expired - s0.reaped_expired),
+        (unsigned long long) (s1.reaped_idle - s0.reaped_idle),
+        (unsigned long long) (s1.evicted - s0.evicted));
+
+    reap_destroy(hl, long_seq);
+    reap_purge();
+} /* test_table_bounded_across_1000_renewals */
+
+static void
+reap_expect_counters(
+    const char                       *what,
+    const struct evpl_rpc2_gss_stats *s0,
+    uint64_t                          expired,
+    uint64_t                          idle,
+    uint64_t                          evicted,
+    uint64_t                          refused)
+{
+    struct evpl_rpc2_gss_stats s1;
+
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.reaped_expired - s0->reaped_expired != expired ||
+                       s1.reaped_idle - s0->reaped_idle != idle ||
+                       s1.evicted - s0->evicted != evicted ||
+                       s1.refused - s0->refused != refused,
+                       "%s: counter deltas expired %llu idle %llu evicted %llu "
+                       "refused %llu, expected %llu %llu %llu %llu", what,
+                       (unsigned long long) (s1.reaped_expired - s0->reaped_expired),
+                       (unsigned long long) (s1.reaped_idle - s0->reaped_idle),
+                       (unsigned long long) (s1.evicted - s0->evicted),
+                       (unsigned long long) (s1.refused - s0->refused),
+                       (unsigned long long) expired, (unsigned long long) idle,
+                       (unsigned long long) evicted,
+                       (unsigned long long) refused);
+} /* reap_expect_counters */
+
+static void
+test_counters_move_as_each_case_expects(void)
+{
+    struct evpl_rpc2_gss_stats s0;
+    uint32_t                   h1, h2, h3, h4, extra;
+    int                        outcome;
+
+    reap_purge();                                  /* the table is now empty */
+
+    /* expired +1 */
+    reap_reset(3600, 1);
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_establish(&h1);
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+    reap_sleep_ms(1100);
+    reap_establish(&h2);
+    reap_expect_counters("expired", &s0, 1, 0, 0, 0);
+
+    /* idle +1: h2 is unused for longer than the 1 s timeout */
+    reap_limits(1, 0, 0);
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_sleep_ms(1100);
+    reap_establish(&h3);
+    reap_expect_counters("idle", &s0, 0, 1, 0, 0);
+
+    /* evicted +1: cap 2, both contexts idle past the 1 s floor, h3 the older */
+    reap_limits(3600, 2, 1);
+    reap_establish(&h4);
+    reap_sleep_ms(1100);
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_establish(&h1);                           /* evicts h3 */
+    reap_expect_counters("evicted", &s0, 0, 0, 1, 0);
+    evpl_test_abort_if(reap_data_call(h3, 1) != OUT_CTXPROBLEM,
+                       "the evicted context must be gone");
+
+    /* refused +1: cap 2, nothing idle for an hour */
+    reap_limits(3600, 2, 3600);
+    evpl_rpc2_gss_get_stats(&s0);
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &extra);
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM, "refusal outcome %d",
+                       outcome);
+    reap_expect_counters("refused", &s0, 0, 0, 0, 1);
+
+    reap_destroy(h4, 1);
+    reap_destroy(h1, 1);
+    reap_limits(0, 0, 0);
+} /* test_counters_move_as_each_case_expects */
+
 struct reap_test {
     const char *name;
     void        (*fn)(
@@ -792,10 +1123,16 @@ static const struct reap_test reap_tests[] = {
       test_indefinite_lifetime_has_no_expiry },
     { "connection_close_does_not_reap",
       test_connection_close_does_not_reap },
+    { "reap_while_reply_pending_fails_cleanly",
+      test_reap_while_reply_pending_fails_cleanly },
+    { "table_bounded_across_1000_renewals",
+      test_table_bounded_across_1000_renewals },
+    { "counters_move_as_each_case_expects",
+      test_counters_move_as_each_case_expects },
 };
 
-/* The server side: the handler is never reached, the tests only use the
- * context-establishment and DATA header paths. */
+/* The server side.  Only the in-flight test sends a GREET, and the server holds
+ * it, as server_late_reply.c does, until the test releases the reply. */
 static void
 server_recv_greet(
     struct evpl               *evpl,
@@ -805,7 +1142,8 @@ server_recv_greet(
     struct evpl_rpc2_encoding *encoding,
     void                      *private_data)
 {
-    evpl_test_abort_if(1, "unexpected GREET call");
+    evpl_test_abort_if(call->id != GREET_HOLD_ID, "unexpected GREET call");
+    g_held = encoding;
 } /* server_recv_greet */
 
 static void
@@ -859,6 +1197,7 @@ main(
     HELLO_V1_init(&prog);
     prog.recv_call_GREET = server_recv_greet;
     programs[0]          = &prog.rpc2;
+    g_prog               = &prog;
 
     server   = evpl_rpc2_server_init(programs, 1);
     endpoint = evpl_endpoint_create(test_address(proto, "127.0.0.1", argv[0]), port);

@@ -233,10 +233,11 @@ unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
 unit_test_rpc2_instance(server_conn_closing STREAM_SOCKET_TCP 8120)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
 unit_test_rpc2_instance(server_gss_reap STREAM_SOCKET_TCP 8230)
-# The reaping cases wait out real one-second lifetimes and idle timeouts.
+# The reaping cases wait out real one-second lifetimes and idle timeouts; the
+# renewal test alone sleeps ~20 s, and ASan runs are slower, so allow 120 s.
 foreach(mech ${EVPL_MECHANISMS})
     set_tests_properties(libevpl/rpc2/server_gss_reap_STREAM_SOCKET_TCP_${mech}
-                         PROPERTIES TIMEOUT 60)
+                         PROPERTIES TIMEOUT 120)
 endforeach()
 
 # One instance per service: the credential and verifier are common to all
