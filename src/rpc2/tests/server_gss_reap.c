@@ -1102,8 +1102,6 @@ test_reap_while_reply_pending_fails_cleanly(void)
     struct wirebuf             msg;
     struct Hello               reply;
     uint32_t                   h1, h2;
-    uint8_t                    results[64];
-    uint32_t                   results_len = sizeof(results);
     int                        rc;
 
     /* Start from an empty table so the sweep's reach (16 per INIT) cannot
@@ -1140,15 +1138,10 @@ test_reap_while_reply_pending_fails_cleanly(void)
     g_held = NULL;
     evpl_test_abort_if(rc, "send_reply_GREET failed: %d", rc);
 
-    /* The wrap failed, so the reply went out unwrapped: just the Hello body,
-     * id (4) + string length (4) + "late" (4) = 12 bytes, with no sequence
-     * number or MIC around it. */
-    rc = reap_recv_reply(g_fd, results, &results_len);
-    evpl_test_abort_if(rc != OUT_SUCCESS, "late reply: outcome %d", rc);
-    evpl_test_abort_if(results_len != 12,
-                       "late reply body is %u bytes, expected 12 (unwrapped)",
-                       results_len);
-
+    /* The wrap failed, so the reply is dropped: it must not go out unwrapped
+     * (that would be the results in the clear under krb5i/krb5p).  Nothing is
+     * sent for it, so the next reply on the wire is the answer to the call
+     * below; a stray unwrapped reply would be read in its place. */
     evpl_test_abort_if(reap_data_call(h1, 2) != OUT_CTXPROBLEM,
                        "a retry on the reaped handle must answer CTXPROBLEM");
     evpl_test_abort_if(reap_data_call(h2, 1) != OUT_SUCCESS,
@@ -1320,12 +1313,29 @@ test_counters_move_as_each_case_expects(void)
     reap_limits(0, 0, 0);
 } /* test_counters_move_as_each_case_expects */
 
+/* Pump the loop until the table is empty or `ms` have passed. */
+static void
+reap_wait_live_zero(unsigned int ms)
+{
+    struct evpl_rpc2_gss_stats st;
+    uint64_t                   deadline = now_ms() + ms;
+
+    for (;;) {
+        evpl_rpc2_gss_get_stats(&st);
+        if (st.live == 0 || now_ms() >= deadline) {
+            return;
+        }
+        test_mbt_continue(g_evpl);
+    }
+} /* reap_wait_live_zero */
+
 /*
  * No INIT arrives to sweep and no call arrives on the context: only the
  * per-thread timer can reclaim it.  The period is shortened through the test
  * environment variable, on a second rpc2 thread created just for this test so
- * that the other tests, which expect an idle table to stay put between calls,
- * run against the default 60 s period.
+ * that the other tests run against the default 60 s period.  (A run longer
+ * than 60 s lets the default timer fire too; it reaps by the same rules as the
+ * INIT sweep, so it cannot change an outcome.)
  */
 static void
 test_timer_sweep_reaps_without_init(void)
@@ -1343,7 +1353,7 @@ test_timer_sweep_reaps_without_init(void)
     evpl_rpc2_set_gss_provider(t2, gss_stub_provider(), NULL);
 
     /* Let the timer clear what earlier tests left behind. */
-    reap_sleep_ms(1600);
+    reap_wait_live_zero(10000);
     evpl_rpc2_gss_get_stats(&s0);
     evpl_test_abort_if(s0.live != 0,
                        "timer did not clear the leftover table: live %llu",
@@ -1352,7 +1362,7 @@ test_timer_sweep_reaps_without_init(void)
     reap_establish(&h);
     evpl_rpc2_gss_get_stats(&s1);
     evpl_test_abort_if(s1.live != 1, "established context not counted");
-    reap_sleep_ms(1800);
+    reap_wait_live_zero(10000);
     evpl_rpc2_gss_get_stats(&s1);
     evpl_test_abort_if(s1.live != 0,
                        "idle context survived with no INIT: live %llu",

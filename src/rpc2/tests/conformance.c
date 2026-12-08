@@ -277,40 +277,6 @@ static const struct known_divergence known_divergences[] = {
       .actual = EXP_NOREPLY,
       .note   = "seq_num above MAXSEQ is discarded rather than rejected" },
 
-    /* RFC 2203 sec 5.3.3.4.1: "When GSS_GetMIC() is called to sign the call
-     * results (service is rpc_gss_svc_integrity), a failure results in no RPC
-     * response being sent."  libevpl's evpl_rpc2_send_reply treats a failed
-     * evpl_rpc2_gss_wrap_reply_integrity as advisory and falls through with
-     * the *unwrapped* body, so the client receives MSG_ACCEPTED/SUCCESS whose
-     * results are bare procedure results with no rpc_gss_integ_data around
-     * them.  The comment there argues that the client will reject the missing
-     * integrity, but that makes correctness depend on the peer noticing, and a
-     * client that does notice cannot tell this apart from an attacker having
-     * stripped the wrapping.  Both entries are the same code path reached two
-     * ways: a mechanism that will not sign, and one that returns a signature
-     * too large for the 512-byte checksum headroom. */
-    { .defect = DEF_GSSINTEGREPLYMICFAILS,
-      .expect = EXP_NOREPLY,
-      .actual = EXP_SUCCESS,
-      .note   = "unsignable krb5i results are returned unwrapped, not dropped" },
-    { .defect = DEF_GSSINTEGREPLYMICOVERSIZE,
-      .expect = EXP_NOREPLY,
-      .actual = EXP_SUCCESS,
-      .note   = "oversized krb5i MIC returns unwrapped results, not a drop" },
-
-    /* The same fallthrough under privacy, and the consequence is not the same.
-     * An unsigned krb5i reply is one the client should refuse; an unsealed
-     * krb5p reply is the results themselves, in the clear, on a connection the
-     * caller asked to have encrypted.  The peer may well notice the missing
-     * wrapping -- but by then the confidentiality it was protecting is already
-     * spent, which is the one failure mode noticing cannot undo.  Recorded
-     * rather than required because it is rpc2's deliberate shape today; it is
-     * the entry to revisit first if that shape is ever reconsidered. */
-    { .defect = DEF_GSSPRIVREPLYWRAPFAILS,
-      .expect = EXP_NOREPLY,
-      .actual = EXP_SUCCESS,
-      .note   = "unsealable krb5p results are returned in the clear, not dropped" },
-
     /* The GSS token of a context-creation call travels in the call ARGUMENTS
      * (rpc_gss_init_arg, RFC 2203 sec 5.2.2), so a token that will not decode
      * is undecodable arguments: GARBAGE_ARGS, per RFC 5531 sec 9 and the same
@@ -4400,17 +4366,16 @@ run_gss_case(
             return gss_exchange(evpl, fd, &msg, NULL, NULL);
 
         case DEF_GSSPRIVREPLYWRAPFAILS:
-            /* The mechanism refuses to seal the reply.  rpc2 treats a failed
-             * reply wrap as advisory and falls through with the body
-             * UNSEALED -- the same shape as the integrity reply-MIC cases and
-             * open to the same objection, sharpened: the caller asked for
-             * confidentiality and receives plaintext, with only the peer's
-             * vigilance standing between that and silence. */
+            /* The mechanism refuses to seal the reply.  The caller asked for
+             * confidentiality, so sending the results unsealed would put
+             * plaintext on the wire: the reply must be dropped, and the
+             * context must still work afterwards.  (The provider is put back
+             * to honest before the silence probe, which needs a MIC.) */
             gss_stub_set_wrap_mode(GSS_STUB_WRAP_FAIL);
             build_gss_priv_call(&msg, 0x47535366, handle, 1, 1, 1, 1);
             outcome = gss_exchange(evpl, fd, &msg, NULL, NULL);
             gss_stub_set_wrap_mode(GSS_STUB_WRAP_HONEST);
-            return outcome;
+            return gss_classify_silence(evpl, fd, outcome, handle, 2);
 
         case DEF_GSSPRIVSEQMISMATCH:
             /* Header seq 1, sealed seq 2: the pair a tamperer would have to
@@ -4495,15 +4460,14 @@ run_gss_case(
             uint32_t results_len = sizeof(results);
 
             /* The call itself is impeccable; only the server's own signature
-             * over the results cannot be produced.  A reply that comes back
-             * anyway is therefore an unsigned reply on a channel the client
-             * asked to have signed, which is what the outcome comparison
-             * catches -- and check_integ_reply confirms it really is
-             * unwrapped rather than wrapped in some other way. */
+            * over the results cannot be produced.  RFC 2203 sec 5.3.3.4.1
+            * says no reply is sent then, and a reply that comes back anyway
+            * is an unsigned reply on a channel the client asked to have
+            * signed.  The silence probe confirms the drop was a decision. */
             build_gss_integ_call(&msg, 0x47535352, handle, 1, 1, 1, 1);
             outcome = gss_exchange(evpl, fd, &msg, results, &results_len);
             if (outcome != EXP_SUCCESS) {
-                return outcome;
+                return gss_classify_silence(evpl, fd, outcome, handle, 2);
             }
             return check_integ_reply(results, results_len, 1, 1)
                    ? ACT_MALFORMED : EXP_SUCCESS;

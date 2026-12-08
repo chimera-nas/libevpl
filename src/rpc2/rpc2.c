@@ -965,6 +965,27 @@ evpl_rpc2_gss_wrap_reply_privacy(
     struct evpl_iovec        *out_iov,
     int                      *out_length);
 
+/*
+ * A krb5i or krb5p reply whose results could not be wrapped is not sent.  The
+ * wrap looks the context up by handle, and the context can have been reaped
+ * (ticket expiry, idle, eviction at the cap) while the call ran.  The results
+ * must not go out in the clear under a service that promises integrity or
+ * privacy; the client times out, retries, is answered CTXPROBLEM and starts a
+ * new context.  The replay-cache capture has already run.
+ */
+static void
+evpl_rpc2_gss_drop_unwrapped_reply(
+    struct evpl              *evpl,
+    struct evpl_rpc2_request *request,
+    struct evpl_iovec        *msg_iov,
+    int                       msg_niov)
+{
+    evpl_rpc2_debug("rpc2 dropped the reply to xid %u: GSS wrap failed",
+                    request->xid);
+    evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
+    evpl_rpc2_request_free(request->thread, request);
+} /* evpl_rpc2_gss_drop_unwrapped_reply */
+
 static int
 evpl_rpc2_send_reply(
     struct evpl                 *evpl,
@@ -1075,9 +1096,9 @@ evpl_rpc2_send_reply(
         /* Integrity service (krb5i): reframe the proc results as
          * rpc_gss_integ_data before the RPC header is prepended.  Non-RDMA
          * only: over RDMA a call asking for this service is refused before it
-         * is dispatched (evpl_rpc2_gss_handle_call).  On failure we
-         * fall through with the unwrapped body -- the client will reject the
-         * reply's missing integrity, which is the safe outcome. */
+         * is dispatched (evpl_rpc2_gss_handle_call).  On failure the reply is
+         * dropped, never sent unwrapped: the context can have been reaped
+         * while the call ran, and the client retries. */
         if (!rdma && error_stat == SUCCESS &&
             request->gss_service == EVPL_RPC2_GSS_SVC_INTEGRITY) {
             int wrapped_len;
@@ -1089,15 +1110,19 @@ evpl_rpc2_send_reply(
                 msg_iov  = &gss_wrapped_iov;
                 msg_niov = 1;
                 length   = wrapped_len;
+            } else {
+                evpl_rpc2_gss_drop_unwrapped_reply(evpl, request, msg_iov,
+                                                   msg_niov);
+                return 0;
             }
         }
 
         /* Privacy service (krb5p): seal the proc results as rpc_gss_priv_data,
-         * under the same non-RDMA / SUCCESS constraints as integrity.  The
-         * fallthrough on failure is deliberate and matches integrity: an
-         * unsealed reply is one the client rejects, which is the safe outcome
-         * -- but note it means a wrap failure is never itself reported, so the
-         * provider is the only place that can say why. */
+         * under the same non-RDMA / SUCCESS constraints as integrity.  On
+         * failure the reply is dropped: sending the results unsealed would put
+         * plaintext on the wire under a service that promises none.  A wrap
+         * failure is therefore not reported to the client; the provider is
+         * the only place that can say why. */
         if (!rdma && error_stat == SUCCESS &&
             request->gss_service == EVPL_RPC2_GSS_SVC_PRIVACY) {
             int wrapped_len;
@@ -1109,6 +1134,10 @@ evpl_rpc2_send_reply(
                 msg_iov  = &gss_wrapped_iov;
                 msg_niov = 1;
                 length   = wrapped_len;
+            } else {
+                evpl_rpc2_gss_drop_unwrapped_reply(evpl, request, msg_iov,
+                                                   msg_niov);
+                return 0;
             }
         }
     } else if (error_stat == RPC_MISMATCH) {
@@ -1756,8 +1785,7 @@ evpl_rpc2_gss_decode_cred(
 
 /* --- process-global context table --- */
 /* The following helpers operate on the global table and assume the caller
- * holds evpl_rpc2_gss_lock (except evpl_rpc2_gss_conn_cleanup, which locks
- * itself). */
+ * holds evpl_rpc2_gss_lock. */
 
 static struct evpl_rpc2_gss_context *
 evpl_rpc2_gss_ctx_lookup(uint32_t handle)
@@ -1927,7 +1955,8 @@ evpl_rpc2_gss_admit(void)
  * cap plus one; evict the
  * least recently used context to bring it back.  The new context sits at the
  * most-recently-used end, so it is never the one evicted.  Caller holds
- * evpl_rpc2_gss_lock, so no other thread sees the table over the cap.
+ * evpl_rpc2_gss_lock, so a table that is one over only because of this INIT
+ * is not seen by another thread.
  */
 static void
 evpl_rpc2_gss_evict_over_cap(
