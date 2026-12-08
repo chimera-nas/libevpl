@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "evpl/evpl.h"
+#include "tests/test_common.h"
 
 #define NPOLL     5
 #define PUMP_ITER 64
@@ -92,7 +93,9 @@ main(
     struct evpl_poll *handle[NPOLL];
     intptr_t          i;
 
-    evpl_init(NULL);
+    /* Selects the mechanism from EVPL_TEST_CORE_MECH, so each per-mechanism
+     * registration of this test really runs that mechanism. */
+    test_evpl_config();
 
     evpl = evpl_create(NULL);
 

@@ -9,13 +9,19 @@
  * AddressSanitizer).  They must grow instead:
  *
  *   - deferrals armed before the loop next runs: 1000, each delivered once;
- *   - timers: 1000 added, then removed;
+ *   - timers: 1000 armed, and a short one-shot added on top of them still
+ *     comes due and fires once; then all removed;
+ *   - active events: 300 readable pipes whose callbacks return without
+ *     draining, as evpl_fd_event.h allows, so they stay on the active list
+ *     and it holds all 300 at once.  Not on Windows, which has no pipes as fd
+ *     events;
  *   - pollers: 1000 registered.  A poller's handle is its slot, so growth must
- *     not move it: each one is seen by the loop as itself, and removing them
- *     out of order leaves none behind;
- *   - events ready in one pass: 300 readable pipes whose callbacks return
- *     without draining, as evpl_fd_event.h allows.  Not on Windows, which has
- *     no pipes as fd events.
+ *     not move it: the loop reaches each one through its handle, and removing
+ *     them out of order leaves none behind.
+ *
+ * The fd events run before the pollers on purpose.  Once a thread has a
+ * poller it may enter poll mode, and a thread in poll mode skips the kernel
+ * wait on epoll, kqueue and select, so the pipes would never be reported.
  *
  * The mechanism comes from EVPL_TEST_CORE_MECH, so ctest runs this against
  * every mechanism compiled in.
@@ -53,6 +59,7 @@ static int failures;
         } while (0)
 
 static int deferral_fired[N];
+static int oneshot_fired;
 static int poll_seen[N];
 
 static void
@@ -82,7 +89,18 @@ timer_cb(
     (void) timer;
 } /* timer_cb */
 
-/* Whichever of these the loop calls on this mechanism, it reads the slot. */
+static void
+oneshot_cb(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    (void) evpl;
+    (void) timer;
+    oneshot_fired++;
+} /* oneshot_cb */
+
+/* The loop calls poll_prepare_cb() through each slot before it waits.  If the
+ * thread enters poll mode it calls poll_cb() instead; either one counts. */
 static void
 poll_cb(
     struct evpl *evpl,
@@ -150,6 +168,7 @@ main(
 {
     static struct evpl_deferral deferrals[N];
     static struct evpl_timer    timers[N];
+    struct evpl_timer           oneshot;
     static struct evpl_poll    *polls[N];
     static struct evpl_poll    *sorted[N];
     struct evpl_deferral        nudge;
@@ -181,15 +200,70 @@ main(
     }
     CHECK(dup == 0, "%d deferrals armed before the loop ran each fired once", N);
 
-    /* --- timers: a long interval so none comes due --- */
+    /* --- timers: a long interval so none of these comes due --- */
 
     for (i = 0; i < N; i++) {
         evpl_add_timer(evpl, &timers[i], timer_cb, 3600ULL * 1000000ULL);
     }
+
+    /* The heap must still put a short one-shot on top of all of them. */
+    evpl_add_oneshot_timer(evpl, &oneshot, oneshot_cb, 1000);
+    for (pass = 0; pass < 1000 && !oneshot_fired; pass++) {
+        evpl_continue(evpl);
+    }
+    CHECK(oneshot_fired == 1, "a 1ms one-shot fired once with %d timers armed", N);
+
     for (i = N - 1; i >= 0; i--) {
         evpl_remove_timer(evpl, &timers[i]);
     }
-    CHECK(1, "%d timers added and removed", N);
+
+#ifndef _WIN32
+    /* --- active events: undrained, so all 300 stay listed at once --- */
+    {
+        static int    rfd[NFD], wfd[NFD];
+        struct rlimit rl;
+        int           p[2], opened = 0;
+
+        /* 2 fds per pipe; macOS starts with a soft limit of 256. */
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4 * NFD) {
+            rl.rlim_cur = rl.rlim_max < 4 * NFD ? rl.rlim_max : 4 * NFD;
+            setrlimit(RLIMIT_NOFILE, &rl);
+        }
+
+        for (i = 0; i < NFD; i++) {
+            if (pipe(p) != 0) {
+                printf("FAIL: pipe %d: %s\n", i, strerror(errno));
+                failures++;
+                break;
+            }
+            rfd[i] = p[0];
+            wfd[i] = p[1];
+            fcntl(rfd[i], F_SETFL, fcntl(rfd[i], F_GETFL) | O_NONBLOCK);
+            evpl_add_fd_event(evpl, &fd_events[i], rfd[i], fd_read_cb, NULL, NULL);
+            evpl_fd_event_read_interest(evpl, &fd_events[i]);
+            opened++;
+        }
+
+        for (i = 0; i < opened; i++) {
+            if (write(wfd[i], "x", 1) != 1) {
+                printf("FAIL: write %d: %s\n", i, strerror(errno));
+                failures++;
+            }
+        }
+
+        for (pass = 0; pass < 100 && count_zero(fd_fired, opened); pass++) {
+            evpl_continue(evpl);
+        }
+        CHECK(opened == NFD && count_zero(fd_fired, opened) == 0,
+              "%d undrained fd events were all delivered", NFD);
+
+        for (i = 0; i < opened; i++) {
+            evpl_remove_fd_event(evpl, &fd_events[i]);
+            close(rfd[i]);
+            close(wfd[i]);
+        }
+    }
+#endif /* ifndef _WIN32 */
 
     /* --- pollers --- */
 
@@ -228,54 +302,6 @@ main(
     evpl_defer(evpl, &nudge);   /* so this pass does not sleep */
     evpl_continue(evpl);
     CHECK(count_zero(poll_seen, N) == N, "no poller runs after all %d are removed", N);
-
-#ifndef _WIN32
-    /* --- events ready in one pass --- */
-    {
-        static int    rfd[NFD], wfd[NFD];
-        struct rlimit rl;
-        int           p[2], opened = 0;
-
-        /* 2 fds per pipe; macOS starts with a soft limit of 256. */
-        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4 * NFD) {
-            rl.rlim_cur = rl.rlim_max < 4 * NFD ? rl.rlim_max : 4 * NFD;
-            setrlimit(RLIMIT_NOFILE, &rl);
-        }
-
-        for (i = 0; i < NFD; i++) {
-            if (pipe(p) != 0) {
-                printf("FAIL: pipe %d: %s\n", i, strerror(errno));
-                failures++;
-                break;
-            }
-            rfd[i] = p[0];
-            wfd[i] = p[1];
-            fcntl(rfd[i], F_SETFL, fcntl(rfd[i], F_GETFL) | O_NONBLOCK);
-            evpl_add_fd_event(evpl, &fd_events[i], rfd[i], fd_read_cb, NULL, NULL);
-            evpl_fd_event_read_interest(evpl, &fd_events[i]);
-            opened++;
-        }
-
-        for (i = 0; i < opened; i++) {
-            if (write(wfd[i], "x", 1) != 1) {
-                printf("FAIL: write %d: %s\n", i, strerror(errno));
-                failures++;
-            }
-        }
-
-        for (pass = 0; pass < 100 && count_zero(fd_fired, opened); pass++) {
-            evpl_continue(evpl);
-        }
-        CHECK(opened == NFD && count_zero(fd_fired, opened) == 0,
-              "%d fd events ready in the same pass were all delivered", NFD);
-
-        for (i = 0; i < opened; i++) {
-            evpl_remove_fd_event(evpl, &fd_events[i]);
-            close(rfd[i]);
-            close(wfd[i]);
-        }
-    }
-#endif /* ifndef _WIN32 */
 
     evpl_destroy(evpl);
 
