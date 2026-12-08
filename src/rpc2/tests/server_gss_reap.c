@@ -1379,6 +1379,318 @@ test_timer_sweep_reaps_without_init(void)
     reap_limits(0, 0, 0);
 } /* test_timer_sweep_reaps_without_init */
 
+/* ------------------------------------------------------------------ *
+* Provider destroy at reap
+*
+* Whatever route removes a context from the table, the provider's destroy()
+* must run for it exactly once: not zero (the mechanism's state leaks) and not
+* twice (a double free).  The stub counts its destroy calls.  Each test starts
+* from an empty table, so the only contexts that can be reaped are its own.
+* ------------------------------------------------------------------ */
+
+static void
+reap_expect_destroys(
+    const char *what,
+    uint64_t    before,
+    uint64_t    expected)
+{
+    uint64_t after = gss_stub_destroy_count();
+
+    evpl_test_abort_if(after != before + expected,
+                       "%s: provider destroy called %llu time(s), expected %llu",
+                       what, (unsigned long long) (after - before),
+                       (unsigned long long) expected);
+} /* reap_expect_destroys */
+
+/* A DESTROY whose outcome the caller wants rather than demands. */
+static int
+reap_destroy_outcome(
+    uint32_t handle,
+    uint32_t seq)
+{
+    struct wirebuf msg;
+
+    build_gss_call(&msg, RPCSEC_GSS_DESTROY, handle, seq);
+    return reap_exchange(g_fd, &msg, NULL, NULL);
+} /* reap_destroy_outcome */
+
+static void
+test_destroy_once_when_expired_on_contact(void)
+{
+    uint64_t d0;
+    uint32_t h;
+
+    reap_purge();
+    reap_reset(3600, 1);
+    reap_establish(&h);
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+    d0 = gss_stub_destroy_count();
+    reap_sleep_ms(1300);
+    evpl_test_abort_if(reap_data_call(h, 1) != OUT_CTXPROBLEM,
+                       "expired handle still usable");
+    reap_expect_destroys("expiry reap on contact", d0, 1);
+    evpl_test_abort_if(reap_data_call(h, 2) != OUT_CTXPROBLEM,
+                       "reaped handle came back");
+    reap_expect_destroys("second call on a reaped handle", d0, 1);
+} /* test_destroy_once_when_expired_on_contact */
+
+static void
+test_destroy_once_when_expired_by_init_sweep(void)
+{
+    uint64_t d0;
+    uint32_t h1, h2;
+
+    reap_purge();
+    reap_reset(3600, 1);
+    reap_establish(&h1);
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+    d0 = gss_stub_destroy_count();
+    reap_sleep_ms(1300);
+    reap_establish(&h2);                           /* the INIT sweep reaps h1 */
+    reap_expect_destroys("expiry reap by the INIT sweep", d0, 1);
+    reap_destroy(h2, 1);
+    reap_expect_destroys("expiry reap plus DESTROY", d0, 2);
+} /* test_destroy_once_when_expired_by_init_sweep */
+
+static void
+test_destroy_once_when_idle_by_init_sweep(void)
+{
+    uint64_t d0;
+    uint32_t h1, h2;
+
+    reap_purge();
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&h1);
+    d0 = gss_stub_destroy_count();
+    reap_sleep_ms(1300);
+    reap_establish(&h2);                           /* the INIT sweep reaps h1 */
+    reap_expect_destroys("idle reap by the INIT sweep", d0, 1);
+    evpl_test_abort_if(reap_data_call(h1, 1) != OUT_CTXPROBLEM,
+                       "idle-reaped handle still usable");
+    reap_destroy(h2, 1);
+    reap_expect_destroys("idle reap plus DESTROY", d0, 2);
+    reap_limits(0, 0, 0);
+} /* test_destroy_once_when_idle_by_init_sweep */
+
+static void
+test_destroy_once_when_reaped_by_timer(void)
+{
+    struct evpl_rpc2_gss_stats s;
+    struct evpl_rpc2_thread   *t2;
+    struct evpl_rpc2_program  *programs[1] = { &g_prog->rpc2 };
+    uint64_t                   d0;
+    uint32_t                   h;
+
+    reap_purge();
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+
+    setenv("EVPL_RPC2_GSS_SWEEP_PERIOD_MS", "200", 1);
+    t2 = evpl_rpc2_thread_init(g_evpl, programs, 1, NULL, NULL);
+    unsetenv("EVPL_RPC2_GSS_SWEEP_PERIOD_MS");
+    evpl_rpc2_set_gss_provider(t2, gss_stub_provider(), NULL);
+
+    d0 = gss_stub_destroy_count();
+    reap_establish(&h);
+    reap_wait_live_zero(10000);
+    evpl_rpc2_gss_get_stats(&s);
+    evpl_test_abort_if(s.live != 0, "timer did not reap: live %llu",
+                       (unsigned long long) s.live);
+    reap_expect_destroys("timer sweep", d0, 1);
+
+    /* More timer firings must not destroy anything again. */
+    reap_sleep_ms(600);
+    reap_expect_destroys("later timer firings", d0, 1);
+
+    evpl_rpc2_thread_destroy(t2, 5000);
+    reap_limits(0, 0, 0);
+} /* test_destroy_once_when_reaped_by_timer */
+
+static void
+test_destroy_once_when_evicted_at_cap(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint64_t                   d0;
+    uint32_t                   h0, h1, h2;
+
+    reap_purge();
+    reap_limits(3600, 2, 1);                       /* cap 2, evict floor 1 s */
+    reap_establish(&h0);
+    reap_sleep_ms(1200);
+    reap_establish(&h1);
+    evpl_rpc2_gss_get_stats(&s0);
+    d0 = gss_stub_destroy_count();
+    reap_establish(&h2);                           /* at the cap: evicts h0 */
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.evicted != s0.evicted + 1, "eviction not counted");
+    reap_expect_destroys("eviction at the cap", d0, 1);
+    evpl_test_abort_if(reap_data_call(h0, 1) != OUT_CTXPROBLEM,
+                       "evicted handle still usable");
+    reap_expect_destroys("call on the evicted handle", d0, 1);
+    reap_destroy(h1, 1);
+    reap_destroy(h2, 1);
+    reap_expect_destroys("eviction plus two DESTROYs", d0, 3);
+    reap_limits(0, 0, 0);
+} /* test_destroy_once_when_evicted_at_cap */
+
+static void
+test_destroy_once_on_explicit_destroy(void)
+{
+    uint64_t d0;
+    uint32_t h;
+
+    reap_purge();
+    reap_establish(&h);
+    d0 = gss_stub_destroy_count();
+    reap_destroy(h, 1);
+    reap_expect_destroys("DESTROY", d0, 1);
+    evpl_test_abort_if(reap_destroy_outcome(h, 2) != OUT_CTXPROBLEM,
+                       "a second DESTROY of the same handle must be refused");
+    reap_expect_destroys("second DESTROY", d0, 1);
+} /* test_destroy_once_on_explicit_destroy */
+
+/*
+ * A failed INIT.  Where the provider has already been handed the half-built
+ * context (it allocated state in accept()), the server must destroy it through
+ * the provider once.  Where it never was (a token the server cannot decode),
+ * there is nothing to destroy and the provider must not hear of it.
+ */
+static void
+test_destroy_once_for_failed_init(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint64_t                   d0;
+    uint32_t                   h;
+    int                        modes[2] = { GSS_STUB_ACCEPT_FAIL,
+                                            GSS_STUB_ACCEPT_FAIL_TOK };
+    int                        i, outcome;
+
+    reap_purge();
+
+    for (i = 0; i < 2; i++) {
+        gss_stub_set_behaviour(modes[i], GSS_STUB_VERIFY_HONEST,
+                               GSS_STUB_MIC_HONEST);
+        evpl_rpc2_gss_get_stats(&s0);
+        d0      = gss_stub_destroy_count();
+        outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &h);
+        gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                               GSS_STUB_MIC_HONEST);
+        evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                           "failed INIT must answer CTXPROBLEM, got %d", outcome);
+        evpl_rpc2_gss_get_stats(&s1);
+        evpl_test_abort_if(s1.live != s0.live, "failed INIT left a context");
+        reap_expect_destroys("failed INIT, accept failure", d0, 1);
+    }
+
+    /* A token that cannot be decoded: the provider never saw the context. */
+    d0      = gss_stub_destroy_count();
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_BAD, &h);
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM, "bad-token INIT outcome %d",
+                       outcome);
+    reap_expect_destroys("failed INIT, undecodable token", d0, 0);
+
+    /* A handshake that fails on its second leg: the provider holds state from
+     * the first leg, and the failed leg destroys it. */
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_CONTINUE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &h);
+    evpl_test_abort_if(outcome != OUT_SUCCESS, "first leg outcome %d", outcome);
+    d0      = gss_stub_destroy_count();
+    outcome = reap_init_leg(g_fd, 1, &h, TOKEN_BAD, NULL);
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM, "bad second leg outcome %d",
+                       outcome);
+    reap_expect_destroys("failed CONTINUE_INIT", d0, 1);
+
+    /* The same, where the second leg decodes but the mechanism rejects it. */
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_CONTINUE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_rpc2_gss_get_stats(&s0);
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &h);
+    evpl_test_abort_if(outcome != OUT_SUCCESS, "first leg outcome %d", outcome);
+    d0 = gss_stub_destroy_count();
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_FAIL, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    outcome = reap_init_leg(g_fd, 1, &h, TOKEN_GOOD, NULL);
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                       "rejected second leg outcome %d", outcome);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != s0.live,
+                       "rejected CONTINUE_INIT left a context");
+    reap_expect_destroys("rejected CONTINUE_INIT", d0, 1);
+} /* test_destroy_once_for_failed_init */
+
+/*
+ * Over a churn that uses every route, the provider's destroy calls equal the
+ * server's own account: expired + idle + evicted + explicit DESTROYs.  Idle
+ * 2 s, lifetime 2 s, cap 4 and a 1 s eviction floor make all of the first
+ * three happen; the test counts the DESTROYs it sent that were accepted.
+ */
+static void
+test_destroy_count_matches_counters_over_churn(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint64_t                   d0, d1, explicit_destroys = 0, established = 0;
+    uint32_t                   h;
+    int                        i, outcome;
+
+    reap_purge();
+    reap_limits(2, 4, 1);
+    gss_stub_set_lifetime(2);
+    evpl_rpc2_gss_get_stats(&s0);
+    d0 = gss_stub_destroy_count();
+
+    for (i = 0; i < 40; i++) {
+        outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &h);
+        evpl_test_abort_if(outcome != OUT_SUCCESS && outcome != OUT_CTXPROBLEM,
+                           "INIT outcome %d", outcome);
+        if (outcome == OUT_SUCCESS) {
+            established++;
+            if (i % 5 == 0) {
+                outcome = reap_destroy_outcome(h, 1);
+                evpl_test_abort_if(outcome != OUT_SUCCESS &&
+                                   outcome != OUT_CTXPROBLEM,
+                                   "DESTROY outcome %d", outcome);
+                if (outcome == OUT_SUCCESS) {
+                    explicit_destroys++;
+                }
+            }
+        }
+        if (i % 4 == 3) {
+            reap_sleep_ms(1100);
+        }
+        if (i == 19) {
+            reap_sleep_ms(2300);            /* idle and lifetime both lapse */
+        }
+    }
+
+    evpl_rpc2_gss_get_stats(&s1);
+    d1 = gss_stub_destroy_count();
+
+    evpl_test_abort_if(s1.evicted == s0.evicted,
+                       "the churn never evicted; the identity is untested");
+    evpl_test_abort_if(s1.reaped_expired + s1.reaped_idle ==
+                       s0.reaped_expired + s0.reaped_idle,
+                       "the churn never reaped; the identity is untested");
+    evpl_test_abort_if(d1 - d0 != (s1.reaped_expired - s0.reaped_expired) +
+                       (s1.reaped_idle - s0.reaped_idle) +
+                       (s1.evicted - s0.evicted) + explicit_destroys,
+                       "destroy calls %llu != expired %llu + idle %llu + "
+                       "evicted %llu + explicit %llu",
+                       (unsigned long long) (d1 - d0),
+                       (unsigned long long) (s1.reaped_expired - s0.reaped_expired),
+                       (unsigned long long) (s1.reaped_idle - s0.reaped_idle),
+                       (unsigned long long) (s1.evicted - s0.evicted),
+                       (unsigned long long) explicit_destroys);
+    evpl_test_abort_if(s1.live != s0.live + established - (d1 - d0),
+                       "live %llu does not match established - destroyed",
+                       (unsigned long long) s1.live);
+    reap_limits(0, 0, 0);
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+} /* test_destroy_count_matches_counters_over_churn */
+
 struct reap_test {
     const char *name;
     void        (*fn)(
@@ -1427,6 +1739,22 @@ static const struct reap_test reap_tests[] = {
       test_counters_move_as_each_case_expects },
     { "timer_sweep_reaps_without_init",
       test_timer_sweep_reaps_without_init },
+    { "destroy_once_when_expired_on_contact",
+      test_destroy_once_when_expired_on_contact },
+    { "destroy_once_when_expired_by_init_sweep",
+      test_destroy_once_when_expired_by_init_sweep },
+    { "destroy_once_when_idle_by_init_sweep",
+      test_destroy_once_when_idle_by_init_sweep },
+    { "destroy_once_when_reaped_by_timer",
+      test_destroy_once_when_reaped_by_timer },
+    { "destroy_once_when_evicted_at_cap",
+      test_destroy_once_when_evicted_at_cap },
+    { "destroy_once_on_explicit_destroy",
+      test_destroy_once_on_explicit_destroy },
+    { "destroy_once_for_failed_init",
+      test_destroy_once_for_failed_init },
+    { "destroy_count_matches_counters_over_churn",
+      test_destroy_count_matches_counters_over_churn },
 };
 
 /* The server side.  Only the in-flight test sends a GREET, and the server holds

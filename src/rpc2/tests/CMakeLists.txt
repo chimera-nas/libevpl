@@ -192,6 +192,7 @@ unit_test_rpc2(server_request_end hello_world.x server_request_end.c)
 unit_test_rpc2(server_conn_closing hello_world.x server_conn_closing.c)
 unit_test_rpc2(server_inspect hello_world.x server_inspect.c)
 unit_test_rpc2(server_gss_reap hello_world.x server_gss_reap.c gss_stub.c)
+unit_test_rpc2(server_gss_reap_mt hello_world.x server_gss_reap_mt.c gss_stub.c)
 
 # The queue depth series is named by thread and shared by the contexts on it.
 unit_test(rpc2 queue_depth_names queue_depth_names.c)
@@ -233,10 +234,13 @@ unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
 unit_test_rpc2_instance(server_conn_closing STREAM_SOCKET_TCP 8120)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
 unit_test_rpc2_instance(server_gss_reap STREAM_SOCKET_TCP 8230)
+unit_test_rpc2_instance(server_gss_reap_mt STREAM_SOCKET_TCP 8231)
 # The reaping cases wait out real one-second lifetimes and idle timeouts; the
 # renewal test alone sleeps ~20 s, and ASan runs are slower, so allow 120 s.
 foreach(mech ${EVPL_MECHANISMS})
     set_tests_properties(libevpl/rpc2/server_gss_reap_STREAM_SOCKET_TCP_${mech}
+                         PROPERTIES TIMEOUT 240)
+    set_tests_properties(libevpl/rpc2/server_gss_reap_mt_STREAM_SOCKET_TCP_${mech}
                          PROPERTIES TIMEOUT 120)
 endforeach()
 

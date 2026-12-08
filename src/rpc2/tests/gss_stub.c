@@ -349,12 +349,22 @@ gss_stub_unwrap(
     return 0;
 } /* gss_stub_unwrap */
 
+static uint64_t gss_stub_destroys;
+
+uint64_t
+gss_stub_destroy_count(void)
+{
+    return __atomic_load_n(&gss_stub_destroys, __ATOMIC_SEQ_CST);
+} /* gss_stub_destroy_count */
+
 static void
 gss_stub_destroy(
     void *provider_arg,
     void *gss_ctx)
 {
     struct gss_stub_ctx *ctx = gss_ctx;
+
+    __atomic_fetch_add(&gss_stub_destroys, 1, __ATOMIC_SEQ_CST);
 
     if (ctx && ctx->magic == GSS_STUB_MAGIC) {
         ctx->magic = 0;

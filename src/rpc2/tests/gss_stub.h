@@ -74,6 +74,13 @@ void
 gss_stub_set_lifetime(
     uint32_t seconds);
 
+/* Number of times the server has called the provider's destroy() since the
+ * process started.  Safe to read from any thread.  A reaped context must
+ * account for exactly one. */
+uint64_t
+gss_stub_destroy_count(
+    void);
+
 /* Independent of set_behaviour so a case can steer sealing without disturbing
  * the accept/verify/mic modes the rest of the suite relies on. */
 void
