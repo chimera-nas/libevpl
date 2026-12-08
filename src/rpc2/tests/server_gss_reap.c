@@ -1320,6 +1320,55 @@ test_counters_move_as_each_case_expects(void)
     reap_limits(0, 0, 0);
 } /* test_counters_move_as_each_case_expects */
 
+/*
+ * No INIT arrives to sweep and no call arrives on the context: only the
+ * per-thread timer can reclaim it.  The period is shortened through the test
+ * environment variable, on a second rpc2 thread created just for this test so
+ * that the other tests, which expect an idle table to stay put between calls,
+ * run against the default 60 s period.
+ */
+static void
+test_timer_sweep_reaps_without_init(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    struct evpl_rpc2_thread   *t2;
+    struct evpl_rpc2_program  *programs[1] = { &g_prog->rpc2 };
+    uint32_t                   h;
+
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+
+    setenv("EVPL_RPC2_GSS_SWEEP_PERIOD_MS", "200", 1);
+    t2 = evpl_rpc2_thread_init(g_evpl, programs, 1, NULL, NULL);
+    unsetenv("EVPL_RPC2_GSS_SWEEP_PERIOD_MS");
+    evpl_rpc2_set_gss_provider(t2, gss_stub_provider(), NULL);
+
+    /* Let the timer clear what earlier tests left behind. */
+    reap_sleep_ms(1600);
+    evpl_rpc2_gss_get_stats(&s0);
+    evpl_test_abort_if(s0.live != 0,
+                       "timer did not clear the leftover table: live %llu",
+                       (unsigned long long) s0.live);
+
+    reap_establish(&h);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != 1, "established context not counted");
+    reap_sleep_ms(1800);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != 0,
+                       "idle context survived with no INIT: live %llu",
+                       (unsigned long long) s1.live);
+    evpl_test_abort_if(s1.reaped_idle != s0.reaped_idle + 1,
+                       "timer reap not counted: %llu -> %llu",
+                       (unsigned long long) s0.reaped_idle,
+                       (unsigned long long) s1.reaped_idle);
+
+    /* Destroying the thread must take its timer with it; a stale timer would
+     * fire into freed memory on the next pass. */
+    evpl_rpc2_thread_destroy(t2, 5000);
+    reap_sleep_ms(500);
+    reap_limits(0, 0, 0);
+} /* test_timer_sweep_reaps_without_init */
+
 struct reap_test {
     const char *name;
     void        (*fn)(
@@ -1366,6 +1415,8 @@ static const struct reap_test reap_tests[] = {
       test_table_bounded_across_1000_renewals },
     { "counters_move_as_each_case_expects",
       test_counters_move_as_each_case_expects },
+    { "timer_sweep_reaps_without_init",
+      test_timer_sweep_reaps_without_init },
 };
 
 /* The server side.  Only the in-flight test sends a GREET, and the server holds

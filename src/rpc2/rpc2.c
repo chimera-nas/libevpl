@@ -232,6 +232,11 @@ struct evpl_rpc2_thread {
      * next event or the deadline. */
     int                                  draining;
     struct evpl_deferral                 drain_wake;
+
+    /* Sweeps the process-global GSS context table for expired and idle
+     * contexts on this thread's loop, so a table nobody is INITing into still
+     * drains.  See evpl_rpc2_gss_timer. */
+    struct evpl_timer                    gss_sweep_timer;
     evpl_rpc2_notify_callback_t          notify_callback;
     void                                *private_data;
     struct evpl_rpc2_msg                *free_msg;
@@ -1842,6 +1847,46 @@ evpl_rpc2_gss_sweep(
     }
     return reaped;
 } /* evpl_rpc2_gss_sweep */
+
+/*
+ * The periodic sweep.  The period is EVPL_RPC2_GSS_SWEEP_PERIOD_US unless the
+ * environment variable EVPL_RPC2_GSS_SWEEP_PERIOD_MS names another, read once
+ * when the thread is created; that variable exists for the tests, which cannot
+ * wait a minute, and is not part of the supported interface.
+ *
+ * Each firing examines at most EVPL_RPC2_GSS_SWEEP_TOTAL contexts, in chunks of
+ * EVPL_RPC2_GSS_SWEEP_CHUNK, taking the global lock afresh for every chunk so
+ * that the calls of every other thread are never held up for more than a chunk.
+ * The cursor persists across firings, so a table larger than one firing's
+ * budget is covered over several.  A thread with no provider does nothing: the
+ * provider is registered after the thread is created.
+ */
+#define EVPL_RPC2_GSS_SWEEP_PERIOD_US 60000000ull
+#define EVPL_RPC2_GSS_SWEEP_CHUNK     64
+#define EVPL_RPC2_GSS_SWEEP_TOTAL     1024
+
+static void
+evpl_rpc2_gss_timer(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct evpl_rpc2_thread *thread = container_of(timer,
+                                                   struct evpl_rpc2_thread,
+                                                   gss_sweep_timer);
+
+    (void) evpl;
+
+    if (!thread->gss_provider) {
+        return;
+    }
+
+    for (int done = 0; done < EVPL_RPC2_GSS_SWEEP_TOTAL;
+         done += EVPL_RPC2_GSS_SWEEP_CHUNK) {
+        evpl_mutex_lock(&evpl_rpc2_gss_lock);
+        evpl_rpc2_gss_sweep(thread, EVPL_RPC2_GSS_SWEEP_CHUNK);
+        evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+    }
+} /* evpl_rpc2_gss_timer */
 
 /*
  * Admission check for a new context, made before the token is parsed.  Caller
@@ -4789,6 +4834,18 @@ evpl_rpc2_thread_init(
         thread->programs = NULL;
     }
 
+    {
+        uint64_t    period_us = EVPL_RPC2_GSS_SWEEP_PERIOD_US;
+        const char *env       = getenv("EVPL_RPC2_GSS_SWEEP_PERIOD_MS");
+
+        if (env && atoll(env) > 0) {
+            period_us = (uint64_t) atoll(env) * 1000ull;
+        }
+
+        evpl_add_timer(evpl, &thread->gss_sweep_timer, evpl_rpc2_gss_timer,
+                       period_us);
+    }
+
     return thread;
 } /* evpl_rpc2_thread_init */
 
@@ -4959,6 +5016,9 @@ evpl_rpc2_thread_destroy(
                        "rpc2 thread %d destroyed with a server still "
                        "attached; call evpl_rpc2_server_detach for every "
                        "server first", thread->id);
+
+    /* Nothing sweeps on behalf of a thread that is going away. */
+    evpl_remove_timer(thread->evpl, &thread->gss_sweep_timer);
 
     DL_FOREACH(thread->conns, rpc2_conn)
     {
