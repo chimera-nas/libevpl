@@ -29,13 +29,16 @@ unit_test_all_mechs_spdk(core timer_oneshot timer_oneshot.c)
 unit_test_all_mechs(core doorbell_remove doorbell_remove.c)
 unit_test_all_mechs(core doorbell_sender doorbell_sender.c)
 
-# More armed deferrals and timers than the initial 256-entry arrays before the
-# loop runs: they must grow, not overflow.  No network.
-unit_test_all_mechs(core deferral_timer_capacity deferral_timer_capacity.c)
+# More deferrals, timers, ready events and pollers than the event loop's
+# initial 256-entry arrays: they must grow, not overflow, and poller handles
+# must survive the growth.  No network.
+unit_test_all_mechs(core loop_array_growth loop_array_growth.c)
 
 foreach(mech ${EVPL_MECHANISMS})
     set_tests_properties(libevpl/core/doorbell_remove_${mech}
                          PROPERTIES TIMEOUT 10)
+    set_tests_properties(libevpl/core/loop_array_growth_${mech}
+                         PROPERTIES TIMEOUT 30)
 endforeach()
 
 # Retiring one poller must leave the other pollers' handles meaning what they
