@@ -206,9 +206,14 @@ main(
         evpl_add_timer(evpl, &timers[i], timer_cb, 3600ULL * 1000000ULL);
     }
 
-    /* The heap must still put a short one-shot on top of all of them. */
+    /* The heap must still put a short one-shot on top of all of them.  Sleep
+     * past its deadline first, and keep a deferral armed on every pass: after
+     * running a due timer the loop waits for the next one, an hour away. */
     evpl_add_oneshot_timer(evpl, &oneshot, oneshot_cb, 1000);
-    for (pass = 0; pass < 1000 && !oneshot_fired; pass++) {
+    evpl_sleep_us(2000);
+    evpl_deferral_init(&nudge, noop_deferral_cb, NULL);
+    for (pass = 0; pass < 10 && !oneshot_fired; pass++) {
+        evpl_defer(evpl, &nudge);
         evpl_continue(evpl);
     }
     CHECK(oneshot_fired == 1, "a 1ms one-shot fired once with %d timers armed", N);
@@ -298,7 +303,6 @@ main(
     }
 
     memset(poll_seen, 0, sizeof(poll_seen));
-    evpl_deferral_init(&nudge, noop_deferral_cb, NULL);
     evpl_defer(evpl, &nudge);   /* so this pass does not sleep */
     evpl_continue(evpl);
     CHECK(count_zero(poll_seen, N) == N, "no poller runs after all %d are removed", N);
