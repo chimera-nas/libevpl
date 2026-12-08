@@ -233,6 +233,11 @@ unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
 unit_test_rpc2_instance(server_conn_closing STREAM_SOCKET_TCP 8120)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
 unit_test_rpc2_instance(server_gss_reap STREAM_SOCKET_TCP 8230)
+# The reaping cases wait out real one-second lifetimes and idle timeouts.
+foreach(mech ${EVPL_MECHANISMS})
+    set_tests_properties(libevpl/rpc2/server_gss_reap_STREAM_SOCKET_TCP_${mech}
+                         PROPERTIES TIMEOUT 60)
+endforeach()
 
 # One instance per service: the credential and verifier are common to all
 # three, but what rides on top of them is not, so a failure should name which.

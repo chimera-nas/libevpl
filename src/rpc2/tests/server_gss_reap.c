@@ -56,6 +56,7 @@
 
 #define MIC_MAX              64
 #define REPLY_TIMEOUT_MS     5000
+#define REAP_POLL_MS         10     /* longest an idle loop pass may block */
 
 /* Outcomes of one exchange. */
 #define OUT_SUCCESS          0
@@ -123,7 +124,9 @@ now_ms(void)
     return (uint64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 } /* now_ms */
 
-/* Pump the event loop for `ms` milliseconds of wall time. */
+/* Pump the event loop for `ms` milliseconds of wall time.  Each pass blocks
+ * for at most REAP_POLL_MS (thread config wait_ms), so this neither hangs on
+ * an idle loop nor spins. */
 static void
 reap_sleep_ms(unsigned int ms)
 {
@@ -501,6 +504,144 @@ test_failed_continue_init_leaves_table_unchanged(void)
                        (unsigned long long) s1.live);
 } /* test_failed_continue_init_leaves_table_unchanged */
 
+/* A fresh limits/lifetime baseline for each reaping test. */
+static void
+reap_reset(
+    uint32_t idle_s,
+    uint32_t lifetime_s)
+{
+    /* The table cap stays at its default: these tests leave contexts behind,
+     * and a small cap would make later tests depend on run order. */
+    reap_limits(idle_s, 0, 0);
+    gss_stub_set_lifetime(lifetime_s);
+} /* reap_reset */
+
+static void
+test_expired_context_is_reaped_and_new_init_works(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   h1, h2;
+
+    reap_reset(3600, 1);                           /* lifetime about a second */
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_establish(&h1);
+    reap_sleep_ms(1300);
+    /* h2 must not expire in a later test's window, which would add a reap. */
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&h2);                           /* INIT sweeps first */
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.reaped_expired != s0.reaped_expired + 1,
+                       "expired reap not counted: %llu -> %llu",
+                       (unsigned long long) s0.reaped_expired,
+                       (unsigned long long) s1.reaped_expired);
+    evpl_test_abort_if(reap_data_call(h1, 1) != OUT_CTXPROBLEM,
+                       "expired handle still usable");
+    evpl_test_abort_if(reap_data_call(h2, 1) != OUT_SUCCESS,
+                       "new context must work");
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+} /* test_expired_context_is_reaped_and_new_init_works */
+
+/* No INIT arrives to sweep: the expired context is refused on contact. */
+static void
+test_expired_context_is_refused_on_contact(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   handle;
+
+    reap_reset(3600, 1);
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_establish(&handle);
+    evpl_test_abort_if(reap_data_call(handle, 1) != OUT_SUCCESS,
+                       "fresh context must work");
+    reap_sleep_ms(1300);
+    evpl_test_abort_if(reap_data_call(handle, 2) != OUT_CTXPROBLEM,
+                       "expired context must answer CTXPROBLEM");
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.reaped_expired != s0.reaped_expired + 1,
+                       "contact reap not counted");
+    evpl_test_abort_if(s1.live != s0.live,
+                       "contact reap left the context in the table");
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+} /* test_expired_context_is_refused_on_contact */
+
+static void
+test_idle_context_is_reaped(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   h1, h2;
+
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_establish(&h1);
+    reap_sleep_ms(1300);
+    reap_establish(&h2);                           /* INIT sweeps first */
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.reaped_idle < s0.reaped_idle + 1,
+                       "idle reap not counted: %llu -> %llu",
+                       (unsigned long long) s0.reaped_idle,
+                       (unsigned long long) s1.reaped_idle);
+    evpl_test_abort_if(s1.reaped_expired != s0.reaped_expired,
+                       "an idle reap was counted as an expiry");
+    evpl_test_abort_if(reap_data_call(h1, 1) != OUT_CTXPROBLEM,
+                       "idle handle still usable");
+    evpl_test_abort_if(reap_data_call(h2, 1) != OUT_SUCCESS,
+                       "new context must work");
+    reap_limits(0, 0, 0);
+} /* test_idle_context_is_reaped */
+
+static void
+test_active_context_is_not_reaped(void)
+{
+    uint32_t handle, other, seq = 1;
+    int      i;
+
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&handle);
+    for (i = 0; i < 7; i++) {                      /* about 2 s of use */
+        reap_sleep_ms(300);
+        evpl_test_abort_if(reap_data_call(handle, seq++) != OUT_SUCCESS,
+                           "active context refused at step %d", i);
+        if (i == 5) {
+            /* An INIT sweeps, well past the idle timeout of an unused one.
+             * Other tests' leftovers may be reaped here; only this context's
+             * fate is asserted, by the calls that follow. */
+            reap_establish(&other);
+        }
+    }
+    evpl_test_abort_if(reap_data_call(handle, seq++) != OUT_SUCCESS,
+                       "active context must survive");
+    reap_limits(0, 0, 0);
+} /* test_active_context_is_not_reaped */
+
+static void
+test_indefinite_lifetime_has_no_expiry(void)
+{
+    uint32_t h1, h2;
+
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&h1);
+    reap_sleep_ms(1300);
+    reap_establish(&h2);                           /* INIT sweep */
+    evpl_test_abort_if(reap_data_call(h1, 1) != OUT_SUCCESS,
+                       "an indefinite context must not expire");
+} /* test_indefinite_lifetime_has_no_expiry */
+
+static void
+test_connection_close_does_not_reap(void)
+{
+    uint32_t      handle;
+    test_socket_t first = g_fd;
+
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&handle);
+
+    g_fd = reap_connect();                         /* fd B */
+    test_socket_close(first);                      /* fd A, which made it */
+    reap_sleep_ms(200);                            /* let the server see the close */
+    evpl_test_abort_if(reap_data_call(handle, 1) != OUT_SUCCESS,
+                       "context must outlive its establishing connection");
+} /* test_connection_close_does_not_reap */
+
 struct reap_test {
     const char *name;
     void        (*fn)(
@@ -512,6 +653,18 @@ static const struct reap_test reap_tests[] = {
       test_stats_live_counts_established_context },
     { "failed_continue_init_leaves_table_unchanged",
       test_failed_continue_init_leaves_table_unchanged },
+    { "expired_context_is_reaped_and_new_init_works",
+      test_expired_context_is_reaped_and_new_init_works },
+    { "expired_context_is_refused_on_contact",
+      test_expired_context_is_refused_on_contact },
+    { "idle_context_is_reaped",
+      test_idle_context_is_reaped },
+    { "active_context_is_not_reaped",
+      test_active_context_is_not_reaped },
+    { "indefinite_lifetime_has_no_expiry",
+      test_indefinite_lifetime_has_no_expiry },
+    { "connection_close_does_not_reap",
+      test_connection_close_does_not_reap },
 };
 
 /* The server side: the handler is never reached, the tests only use the
@@ -570,6 +723,9 @@ main(
         struct evpl_thread_config *tcfg = evpl_thread_config_init();
 
         evpl_thread_config_set_name(tcfg, "srvgssreap");
+        /* The loop blocks without bound when idle (nothing else wakes it), so
+         * a timed wait must bound each pass; see reap_sleep_ms(). */
+        evpl_thread_config_set_wait_ms(tcfg, REAP_POLL_MS);
         g_evpl = evpl_create(tcfg);
     }
 

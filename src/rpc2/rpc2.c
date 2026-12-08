@@ -1457,24 +1457,32 @@ evpl_rpc2_send_reply_success(
  * reply header plus an RPCSEC_GSS verifier (a GSS MIC). */
 #define EVPL_RPC2_GSS_REPLY_RESERVE 1024
 
+/* Contexts examined by the sweep that runs ahead of each INIT. */
+#define EVPL_RPC2_GSS_INIT_SWEEP    16
+
 struct evpl_rpc2_gss_context {
-    uint32_t              handle;       /* server-minted; uthash key */
-    void                 *gss_ctx;      /* provider context cookie */
-    int                   established;
-    uint32_t              service;      /* last service seen (informational) */
+    uint32_t                      handle; /* server-minted; uthash key */
+    void                         *gss_ctx; /* provider context cookie */
+    int                           established;
+    uint32_t                      service; /* last service seen (informational) */
     /* Sliding replay window: seq_high is the largest accepted seq_num;
      * bit i of seq_mask marks (seq_high - i) as already seen. */
-    uint32_t              seq_high;
-    uint64_t              seq_mask;
-    char                  principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
-    uint64_t              expiry_ns;     /* monotonic; 0 = no expiry */
-    uint64_t              last_used_ns;  /* monotonic */
+    uint32_t                      seq_high;
+    uint64_t                      seq_mask;
+    char                          principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
+    uint64_t                      expiry_ns; /* monotonic; 0 = no expiry */
+    uint64_t                      last_used_ns; /* monotonic */
+    /* Idle reaping and eviction scan lru from the head (least recently used).
+     * The expiry sweep walks age (insertion order) from a rolling cursor so
+     * it also visits contexts that were used recently. */
+    struct evpl_rpc2_gss_context *lru_prev, *lru_next;
+    struct evpl_rpc2_gss_context *age_prev, *age_next;
     /* RPCSEC_GSS handles are server-global (a context established on one
      * connection may be presented on another -- NFSv4.1 session trunking /
      * BIND_CONN_TO_SESSION), so the table below is process-wide rather than
      * per-connection.  Contexts outlive connections.  A context is reclaimed
      * by DESTROY, by expiry, by the idle sweep, or by eviction at the cap. */
-    struct UT_hash_handle hh;
+    struct UT_hash_handle         hh;
 };
 
 /*
@@ -1487,6 +1495,9 @@ struct evpl_rpc2_gss_context {
 static struct evpl_rpc2_gss_context *evpl_rpc2_gss_table       = NULL;
 static evpl_mutex_t                  evpl_rpc2_gss_lock        = EVPL_MUTEX_INITIALIZER;
 static uint32_t                      evpl_rpc2_gss_next_handle = 0;
+static struct evpl_rpc2_gss_context *evpl_rpc2_gss_lru         = NULL;    /* head: least recently used */
+static struct evpl_rpc2_gss_context *evpl_rpc2_gss_age         = NULL;    /* insertion order */
+static struct evpl_rpc2_gss_context *evpl_rpc2_gss_age_cursor  = NULL;    /* next context the sweep examines */
 
 static struct evpl_rpc2_gss_limits   evpl_rpc2_gss_limits = {
     .idle_s           = EVPL_RPC2_GSS_DEFAULT_IDLE_S,
@@ -1764,6 +1775,8 @@ evpl_rpc2_gss_ctx_create(void)
 
     ctx->last_used_ns = evpl_rpc2_gss_now_ns();
     HASH_ADD(hh, evpl_rpc2_gss_table, handle, sizeof(ctx->handle), ctx);
+    DL_APPEND2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+    DL_APPEND2(evpl_rpc2_gss_age, ctx, age_prev, age_next);
     return ctx;
 } /* evpl_rpc2_gss_ctx_create */
 
@@ -1772,12 +1785,63 @@ evpl_rpc2_gss_ctx_destroy(
     struct evpl_rpc2_thread      *thread,
     struct evpl_rpc2_gss_context *ctx)
 {
+    if (evpl_rpc2_gss_age_cursor == ctx) {
+        evpl_rpc2_gss_age_cursor = ctx->age_next;
+    }
+    DL_DELETE2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+    DL_DELETE2(evpl_rpc2_gss_age, ctx, age_prev, age_next);
     HASH_DELETE(hh, evpl_rpc2_gss_table, ctx);
     if (ctx->gss_ctx && thread->gss_provider && thread->gss_provider->destroy) {
         thread->gss_provider->destroy(thread->gss_provider_arg, ctx->gss_ctx);
     }
     evpl_free(ctx);
 } /* evpl_rpc2_gss_ctx_destroy */
+
+/* Record a use: move the context to the most-recently-used end. */
+static void
+evpl_rpc2_gss_lru_touch(struct evpl_rpc2_gss_context *ctx)
+{
+    ctx->last_used_ns = evpl_rpc2_gss_now_ns();
+    DL_DELETE2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+    DL_APPEND2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+} /* evpl_rpc2_gss_lru_touch */
+
+/*
+ * Examine up to `budget` contexts from the rolling cursor and reap the expired
+ * and idle ones.  Caller holds evpl_rpc2_gss_lock.  Returns the number reaped.
+ * A context still being established (not yet complete) has no expiry but is
+ * subject to the idle test, so an abandoned half-built context is reclaimed.
+ * CONTINUE_INIT does not refresh the last-used time, so a handshake whose legs
+ * together outlast the idle timeout can be reaped part way through.
+ */
+static int
+evpl_rpc2_gss_sweep(
+    struct evpl_rpc2_thread *thread,
+    int                      budget)
+{
+    uint64_t now    = evpl_rpc2_gss_now_ns();
+    uint64_t idle   = (uint64_t) evpl_rpc2_gss_limits.idle_s * 1000000000ull;
+    int      reaped = 0;
+
+    for (int i = 0; i < budget && evpl_rpc2_gss_age; i++) {
+        struct evpl_rpc2_gss_context *ctx = evpl_rpc2_gss_age_cursor ?
+            evpl_rpc2_gss_age_cursor : evpl_rpc2_gss_age;
+
+        /* A NULL cursor means "start at the head" on the next pass. */
+        evpl_rpc2_gss_age_cursor = ctx->age_next;
+
+        if (ctx->expiry_ns && now >= ctx->expiry_ns) {
+            evpl_rpc2_gss_stats_g.reaped_expired++;
+        } else if (now - ctx->last_used_ns >= idle) {
+            evpl_rpc2_gss_stats_g.reaped_idle++;
+        } else {
+            continue;
+        }
+        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+        reaped++;
+    }
+    return reaped;
+} /* evpl_rpc2_gss_sweep */
 
 /*
  * Connection teardown does NOT reap GSS contexts.  RPCSEC_GSS context handles
@@ -2442,6 +2506,7 @@ evpl_rpc2_gss_handle_init(
 
     /* INIT starts a new context; CONTINUE_INIT resumes an existing one. */
     if (cred->proc == RPCSEC_GSS_INIT) {
+        evpl_rpc2_gss_sweep(thread, EVPL_RPC2_GSS_INIT_SWEEP);
         ctx = evpl_rpc2_gss_ctx_create();
     } else {
         uint32_t handle = 0;
@@ -2643,6 +2708,15 @@ evpl_rpc2_gss_handle_call(
         return 0;
     }
 
+    /* An expired context is reaped on contact; the peer re-establishes. */
+    if (ctx->expiry_ns && evpl_rpc2_gss_now_ns() >= ctx->expiry_ns) {
+        evpl_rpc2_gss_stats_g.reaped_expired++;
+        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+        evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+        evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
+        return 0;
+    }
+
     /* Verify the call verifier: a GSS MIC over the RPC header from the xid
      * through the credential (everything signed by the client before verf). */
     signed_len = 24 + 8 + evpl_rpc2_gss_pad4(cred_blob_len);
@@ -2671,6 +2745,10 @@ evpl_rpc2_gss_handle_call(
         evpl_rpc2_request_free(thread, request);
         return 0;
     }
+
+    /* Last-used moves only for a request whose header verified and that is
+     * not a replay: a replayed packet must not keep a context alive. */
+    evpl_rpc2_gss_lru_touch(ctx);
 
     /* Pre-compute the reply verifier: a GSS MIC over the request seq_num.
      * Computed here, ahead of any work on the body, because a DESTROY has no
