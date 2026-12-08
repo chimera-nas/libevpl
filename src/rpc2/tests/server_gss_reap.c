@@ -360,10 +360,12 @@ build_init_call(
     }
 } /* build_init_call */
 
-/* A DATA call on the NULL procedure with a valid header MIC. */
+/* An authenticated call (DATA or DESTROY) on the NULL procedure with a valid
+ * header MIC. */
 static void
-build_data_call(
+build_gss_call(
     struct wirebuf *msg,
+    uint32_t        gss_proc,
     uint32_t        handle,
     uint32_t        seq)
 {
@@ -377,14 +379,14 @@ build_data_call(
     put32(msg, HELLO_PROG_NUMBER);
     put32(msg, HELLO_VERS_NUMBER);
     put32(msg, 0);                      /* NULL procedure */
-    cred_len = put_gss_cred(msg, RPCSEC_GSS_DATA, seq, &handle);
+    cred_len = put_gss_cred(msg, gss_proc, seq, &handle);
 
     /* The signed range is the header through the credential. */
     gss_stub_mic(msg->data, 24 + 8 + ((cred_len + 3) & ~3u), mic);
     put32(msg, RPCSEC_GSS_FLAVOR);
     put32(msg, GSS_STUB_MIC_LEN);
     put_bytes(msg, mic, GSS_STUB_MIC_LEN);
-} /* build_data_call */
+} /* build_gss_call */
 
 /*
  * One INIT or CONTINUE_INIT exchange.  leg 0 is INIT; leg 1 is CONTINUE_INIT
@@ -438,9 +440,24 @@ reap_data_call(
 {
     struct wirebuf msg;
 
-    build_data_call(&msg, handle, seq);
+    build_gss_call(&msg, RPCSEC_GSS_DATA, handle, seq);
     return reap_exchange(g_fd, &msg, NULL, NULL);
 } /* reap_data_call */
+
+/* Retire `handle` with a verified RPCSEC_GSS_DESTROY. */
+static void
+reap_destroy(
+    uint32_t handle,
+    uint32_t seq)
+{
+    struct wirebuf msg;
+    int            outcome;
+
+    build_gss_call(&msg, RPCSEC_GSS_DESTROY, handle, seq);
+    outcome = reap_exchange(g_fd, &msg, NULL, NULL);
+    evpl_test_abort_if(outcome != OUT_SUCCESS, "DESTROY failed: outcome %d",
+                       outcome);
+} /* reap_destroy */
 
 static void
 reap_limits(
@@ -642,6 +659,111 @@ test_connection_close_does_not_reap(void)
                        "context must outlive its establishing connection");
 } /* test_connection_close_does_not_reap */
 
+/*
+ * The cap tests need a table holding only their own contexts: a small cap with
+ * leftovers from other tests would evict one of those instead.  They run first
+ * and destroy everything they create, and check the precondition.
+ */
+static void
+reap_require_empty_table(void)
+{
+    struct evpl_rpc2_gss_stats st;
+
+    evpl_rpc2_gss_get_stats(&st);
+    evpl_test_abort_if(st.live != 0,
+                       "cap tests must run first: %llu contexts already live",
+                       (unsigned long long) st.live);
+} /* reap_require_empty_table */
+
+static void
+test_cap_evicts_longest_idle(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   h[5];
+    uint32_t                   seq = 1;
+    int                        i, j;
+
+    reap_require_empty_table();
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    reap_limits(3600, 4, 1);                       /* cap 4, evict floor 1 s */
+
+    for (i = 0; i < 4; i++) {
+        reap_establish(&h[i]);
+    }
+    /* h[0] sits idle past the floor while the other three stay busy. */
+    for (i = 0; i < 3; i++) {
+        reap_sleep_ms(400);
+        for (j = 1; j < 4; j++) {
+            evpl_test_abort_if(reap_data_call(h[j], seq) != OUT_SUCCESS,
+                               "busy context %d refused", j);
+        }
+        seq++;
+    }
+    reap_sleep_ms(100);
+
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_establish(&h[4]);                         /* at the cap: evicts h[0] */
+    evpl_rpc2_gss_get_stats(&s1);
+
+    evpl_test_abort_if(s1.evicted != s0.evicted + 1,
+                       "eviction not counted: %llu -> %llu",
+                       (unsigned long long) s0.evicted,
+                       (unsigned long long) s1.evicted);
+    evpl_test_abort_if(s1.refused != s0.refused, "INIT was refused");
+    evpl_test_abort_if(s1.live != 4, "live %llu, expected 4 at the cap",
+                       (unsigned long long) s1.live);
+    evpl_test_abort_if(reap_data_call(h[0], seq) != OUT_CTXPROBLEM,
+                       "the longest-idle context must be the one evicted");
+    for (i = 1; i < 5; i++) {
+        evpl_test_abort_if(reap_data_call(h[i], seq) != OUT_SUCCESS,
+                           "context %d must survive the eviction", i);
+        reap_destroy(h[i], seq + 1);
+    }
+    reap_limits(0, 0, 0);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != 0, "cleanup left %llu contexts",
+                       (unsigned long long) s1.live);
+} /* test_cap_evicts_longest_idle */
+
+static void
+test_cap_with_no_idle_context_refuses_init(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint32_t                   h[4], extra;
+    int                        i, outcome;
+
+    reap_require_empty_table();
+    reap_reset(3600, EVPL_RPC2_GSS_INDEFINITE);
+    reap_limits(3600, 4, 3600);                    /* nothing is idle that long */
+
+    for (i = 0; i < 4; i++) {
+        reap_establish(&h[i]);
+    }
+    evpl_rpc2_gss_get_stats(&s0);
+    outcome = reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &extra);
+    evpl_rpc2_gss_get_stats(&s1);
+
+    evpl_test_abort_if(outcome != OUT_CTXPROBLEM,
+                       "INIT at the cap must answer CTXPROBLEM, got %d",
+                       outcome);
+    evpl_test_abort_if(s1.refused != s0.refused + 1,
+                       "refusal not counted: %llu -> %llu",
+                       (unsigned long long) s0.refused,
+                       (unsigned long long) s1.refused);
+    evpl_test_abort_if(s1.evicted != s0.evicted, "an active context was evicted");
+    evpl_test_abort_if(s1.live != 4, "live %llu, expected 4",
+                       (unsigned long long) s1.live);
+    for (i = 0; i < 4; i++) {
+        evpl_test_abort_if(reap_data_call(h[i], 1) != OUT_SUCCESS,
+                           "existing context %d must keep working", i);
+        reap_destroy(h[i], 2);
+    }
+    reap_limits(0, 0, 0);
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.live != 0, "cleanup left %llu contexts",
+                       (unsigned long long) s1.live);
+} /* test_cap_with_no_idle_context_refuses_init */
+
 struct reap_test {
     const char *name;
     void        (*fn)(
@@ -649,6 +771,11 @@ struct reap_test {
 };
 
 static const struct reap_test reap_tests[] = {
+    /* The cap tests first: they need an empty table (see above). */
+    { "cap_evicts_longest_idle",
+      test_cap_evicts_longest_idle },
+    { "cap_with_no_idle_context_refuses_init",
+      test_cap_with_no_idle_context_refuses_init },
     { "stats_live_counts_established_context",
       test_stats_live_counts_established_context },
     { "failed_continue_init_leaves_table_unchanged",

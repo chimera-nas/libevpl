@@ -1844,6 +1844,35 @@ evpl_rpc2_gss_sweep(
 } /* evpl_rpc2_gss_sweep */
 
 /*
+ * Make room for one more context.  Caller holds evpl_rpc2_gss_lock.  At the
+ * cap the least recently used context is evicted, but only if it has been idle
+ * at least the eviction floor: an active context is never evicted.  Returns 0
+ * when there is room, -1 when the INIT must be refused.
+ */
+static int
+evpl_rpc2_gss_make_room(struct evpl_rpc2_thread *thread)
+{
+    struct evpl_rpc2_gss_context *oldest;
+    uint64_t                      floor;
+
+    if (HASH_CNT(hh, evpl_rpc2_gss_table) < evpl_rpc2_gss_limits.max_contexts) {
+        return 0;
+    }
+
+    oldest = evpl_rpc2_gss_lru;        /* head: least recently used */
+    floor  = (uint64_t) evpl_rpc2_gss_limits.evict_min_idle_s * 1000000000ull;
+
+    if (oldest && evpl_rpc2_gss_now_ns() - oldest->last_used_ns >= floor) {
+        evpl_rpc2_gss_stats_g.evicted++;
+        evpl_rpc2_gss_ctx_destroy(thread, oldest);
+        return 0;
+    }
+
+    evpl_rpc2_gss_stats_g.refused++;
+    return -1;
+} /* evpl_rpc2_gss_make_room */
+
+/*
  * Connection teardown does NOT reap GSS contexts.  RPCSEC_GSS context handles
  * are server-global and routinely outlive the connection they were
  * established on: the Linux client establishes contexts via rpc.gssd on a
@@ -2507,6 +2536,11 @@ evpl_rpc2_gss_handle_init(
     /* INIT starts a new context; CONTINUE_INIT resumes an existing one. */
     if (cred->proc == RPCSEC_GSS_INIT) {
         evpl_rpc2_gss_sweep(thread, EVPL_RPC2_GSS_INIT_SWEEP);
+        if (evpl_rpc2_gss_make_room(thread)) {
+            evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+            evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
+            return;
+        }
         ctx = evpl_rpc2_gss_ctx_create();
     } else {
         uint32_t handle = 0;
