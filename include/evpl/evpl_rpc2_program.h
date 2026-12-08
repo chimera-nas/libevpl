@@ -52,6 +52,21 @@
  */
 #define EVPL_RPC2_REPLY_RDMA_ERROR   (-4)
 
+/*
+ * Status passed to a client reply callback when the call was refused on this
+ * side and never sent: the connection cannot carry what its credential asks
+ * for.  Today that is one case, an RPCSEC_GSS context with the integrity or
+ * privacy service named in a call on an RPC-over-RDMA connection, where rpc2
+ * carries only the authentication service; sending the arguments unprotected
+ * under such a credential is not an answer.  The peer saw nothing and the
+ * connection is fine: the same call can be made under a credential the
+ * connection does carry, or on a connection that carries this one.
+ *
+ * Unlike every other completion this one cannot wait for the peer, so the
+ * callback runs before evpl_rpc2_call returns.
+ */
+#define EVPL_RPC2_REPLY_NOT_SENT     (-5)
+
 struct prometheus_histogram_instance;
 
 #ifndef container_of
@@ -227,6 +242,15 @@ struct evpl_rpc2_program {
  * and all, not just the payload -- a responder handed a chunk too small for
  * the reply declines it and answers inline.  Only honored over RDMA; the
  * buffer is libevpl's and is released with the request.
+ *
+ * A call that returns 0 is completed through `callback`, never more than
+ * once: with its reply, or with a negative EVPL_RPC2_REPLY_* status when there
+ * is none.  req_iov, and the buffers of a read chunk in rdma_chunk, are
+ * consumed either way.  A call refused on this side before it is sent
+ * (EVPL_RPC2_REPLY_NOT_SENT) is completed before this function returns; every
+ * other completion comes later, from the event loop.  A non-zero return means
+ * the call could not be put together -- an RPCSEC_GSS credential, checksum or
+ * wrap failure -- and was not sent.
  */
 EVPL_RPC2_API int
 evpl_rpc2_call(
