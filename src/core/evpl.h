@@ -197,7 +197,7 @@ struct evpl {
     uint64_t                      last_activity;
     uint64_t                      poll_iterations;
 
-    struct evpl_poll             *poll;
+    struct evpl_poll            **poll;     /* slots never move: each is a handle */
     int                           num_poll;
     int                           max_poll;
 

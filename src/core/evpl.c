@@ -766,7 +766,7 @@ evpl_create(struct evpl_thread_config *config)
 
     evpl_mutex_init(&evpl->lock, NULL);
 
-    evpl->poll     = evpl_calloc(256, sizeof(struct evpl_poll));
+    evpl->poll     = evpl_calloc(256, sizeof(struct evpl_poll *));
     evpl->max_poll = 256;
 
     evpl->active_events     = evpl_calloc(256, sizeof(struct evpl_event *));
@@ -848,7 +848,7 @@ evpl_continue(struct evpl *evpl)
         poll_activity = evpl->activity;
 
         for (i = 0; i < evpl->num_poll; ++i) {
-            poll = &evpl->poll[i];
+            poll = evpl->poll[i];
             if (poll->callback) {
                 poll->callback(evpl, poll->private_data);
             }
@@ -856,7 +856,7 @@ evpl_continue(struct evpl *evpl)
 
         if (evpl->core.ops->dispatch) {
             for (i = 0; i < evpl->num_poll; ++i) {
-                poll = &evpl->poll[i];
+                poll = evpl->poll[i];
                 if (poll->prepare_callback) {
                     poll->prepare_callback(evpl, poll->private_data);
                 }
@@ -941,7 +941,7 @@ evpl_continue(struct evpl *evpl)
             elapsed > evpl->spin_ticks) {
             if (evpl->poll_mode) {
                 for (i = 0; i < evpl->num_poll; ++i) {
-                    poll = &evpl->poll[i];
+                    poll = evpl->poll[i];
                     if (poll->exit_callback) {
                         poll->exit_callback(evpl, poll->private_data);
                     }
@@ -953,7 +953,7 @@ evpl_continue(struct evpl *evpl)
 
             if (evpl->config.poll_mode && evpl->num_poll && !evpl->poll_mode) {
                 for (i = 0; i < evpl->num_poll; ++i) {
-                    poll = &evpl->poll[i];
+                    poll = evpl->poll[i];
                     if (poll->enter_callback) {
                         poll->enter_callback(evpl, poll->private_data);
                     }
@@ -992,7 +992,7 @@ evpl_continue(struct evpl *evpl)
          * timeout waits that consume a previous wakeup.  Run every callback
          * even if an earlier one vetoes sleep, before application wait hooks. */
         for (i = 0; i < evpl->num_poll; ++i) {
-            poll = &evpl->poll[i];
+            poll = evpl->poll[i];
             if (poll->prepare_callback &&
                 poll->prepare_callback(evpl, poll->private_data)) {
                 msecs = 0;
@@ -1382,6 +1382,10 @@ evpl_destroy(struct evpl *evpl)
     evpl_free(evpl->active_events);
     evpl_free(evpl->active_deferrals);
     evpl_free(evpl->timers);
+
+    for (int i = 0; i < evpl->max_poll; ++i) {
+        evpl_free(evpl->poll[i]);
+    }
     evpl_free(evpl->poll);
 
     atomic_fetch_sub(&evpl_shared->contexts, 1);
