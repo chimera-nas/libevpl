@@ -32,9 +32,9 @@ struct evpl_rpc2_thread;
 struct evpl_iovec;
 
 /* RPCSEC_GSS services (rpc_gss_service_t, RFC 2203 sec 5). */
-#define EVPL_RPC2_GSS_SVC_NONE      1   /* krb5  -- authentication only      */
-#define EVPL_RPC2_GSS_SVC_INTEGRITY 2   /* krb5i -- per-message MIC          */
-#define EVPL_RPC2_GSS_SVC_PRIVACY   3   /* krb5p -- per-message wrap/encrypt */
+#define EVPL_RPC2_GSS_SVC_NONE        1 /* krb5  -- authentication only      */
+#define EVPL_RPC2_GSS_SVC_INTEGRITY   2 /* krb5i -- per-message MIC          */
+#define EVPL_RPC2_GSS_SVC_PRIVACY     3 /* krb5p -- per-message wrap/encrypt */
 
 /*
  * Upper bound on what sealing adds to a message: the mechanism's token header,
@@ -43,10 +43,18 @@ struct evpl_iovec;
  * it is only used to size a buffer, and a provider whose framing does not fit
  * fails cleanly rather than truncating.
  */
-#define EVPL_RPC2_GSS_SEAL_MAX      512
+#define EVPL_RPC2_GSS_SEAL_MAX        512
+
+/* Context lifetime reported by a provider whose contexts never expire. */
+#define EVPL_RPC2_GSS_INDEFINITE      0xFFFFFFFFu
+
+/* Defaults for the limits below. */
+#define EVPL_RPC2_GSS_DEFAULT_IDLE_S  3600u
+#define EVPL_RPC2_GSS_DEFAULT_MAX     65536u
+#define EVPL_RPC2_GSS_DEFAULT_EVICT_S 60u
 
 /* Maximum length of a textual principal name we surface to the host. */
-#define EVPL_RPC2_GSS_PRINCIPAL_MAX 256
+#define EVPL_RPC2_GSS_PRINCIPAL_MAX   256
 
 struct evpl_rpc2_gss_provider {
     /*
@@ -60,6 +68,10 @@ struct evpl_rpc2_gss_provider {
      * *complete=1, fills `principal` with the authenticated source name
      * (NUL-terminated), and may still return a final output token.
      *
+     * On completion, *lifetime_s is the context lifetime in seconds from
+     * gss_accept_sec_context's time_rec, or EVPL_RPC2_GSS_INDEFINITE.  A
+     * provider that does not know sets it to EVPL_RPC2_GSS_INDEFINITE.
+     *
      * Returns 0 on success (continue or complete), -1 on a GSS error.
      */
     int (*accept)(
@@ -70,6 +82,7 @@ struct evpl_rpc2_gss_provider {
         void      **out_token,
         size_t     *out_len,
         int        *complete,
+        uint32_t   *lifetime_s,
         char       *principal,
         size_t      principal_sz);
 
@@ -254,3 +267,30 @@ evpl_rpc2_set_gss_provider(
     struct evpl_rpc2_thread             *thread,
     const struct evpl_rpc2_gss_provider *provider,
     void                                *provider_arg);
+
+/*
+ * Bounds on the server-side context table.  The table is process-global, so
+ * these apply to every rpc2 thread.  A zero field selects its default.
+ */
+struct evpl_rpc2_gss_limits {
+    uint32_t idle_s;            /* reap a context unused this long */
+    uint32_t max_contexts;      /* table cap */
+    uint32_t evict_min_idle_s;  /* at the cap, evict only a context idle this long */
+};
+
+/* Counters for the server-side context table (process-global). */
+struct evpl_rpc2_gss_stats {
+    uint64_t live;              /* contexts in the table now */
+    uint64_t reaped_expired;
+    uint64_t reaped_idle;
+    uint64_t evicted;
+    uint64_t refused;           /* INITs refused at the cap */
+};
+
+EVPL_RPC2_API void
+evpl_rpc2_gss_set_limits(
+    const struct evpl_rpc2_gss_limits *limits);
+
+EVPL_RPC2_API void
+evpl_rpc2_gss_get_stats(
+    struct evpl_rpc2_gss_stats *stats);

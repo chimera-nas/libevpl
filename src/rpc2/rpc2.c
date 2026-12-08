@@ -1458,23 +1458,23 @@ evpl_rpc2_send_reply_success(
 #define EVPL_RPC2_GSS_REPLY_RESERVE 1024
 
 struct evpl_rpc2_gss_context {
-    uint32_t               handle;      /* server-minted; uthash key */
-    void                  *gss_ctx;     /* provider context cookie */
-    int                    established;
-    uint32_t               service;     /* last service seen (informational) */
+    uint32_t              handle;       /* server-minted; uthash key */
+    void                 *gss_ctx;      /* provider context cookie */
+    int                   established;
+    uint32_t              service;      /* last service seen (informational) */
     /* Sliding replay window: seq_high is the largest accepted seq_num;
      * bit i of seq_mask marks (seq_high - i) as already seen. */
-    uint32_t               seq_high;
-    uint64_t               seq_mask;
-    char                   principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
-    /* The connection that established this context.  RPCSEC_GSS handles are
-     * server-global (a context established on one connection may be presented
-     * on another -- NFSv4.1 session trunking / BIND_CONN_TO_SESSION), so the
-     * table below is process-wide rather than per-connection.  We still reap a
-     * context when its creating connection drops (unless explicitly destroyed
-     * sooner), which covers the common single-connection case without leaking. */
-    struct evpl_rpc2_conn *creator_conn;
-    struct UT_hash_handle  hh;
+    uint32_t              seq_high;
+    uint64_t              seq_mask;
+    char                  principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
+    uint64_t              expiry_ns;     /* monotonic; 0 = no expiry */
+    uint64_t              last_used_ns;  /* monotonic */
+    /* RPCSEC_GSS handles are server-global (a context established on one
+     * connection may be presented on another -- NFSv4.1 session trunking /
+     * BIND_CONN_TO_SESSION), so the table below is process-wide rather than
+     * per-connection.  Contexts outlive connections.  A context is reclaimed
+     * by DESTROY, by expiry, by the idle sweep, or by eviction at the cap. */
+    struct UT_hash_handle hh;
 };
 
 /*
@@ -1487,6 +1487,42 @@ struct evpl_rpc2_gss_context {
 static struct evpl_rpc2_gss_context *evpl_rpc2_gss_table       = NULL;
 static evpl_mutex_t                  evpl_rpc2_gss_lock        = EVPL_MUTEX_INITIALIZER;
 static uint32_t                      evpl_rpc2_gss_next_handle = 0;
+
+static struct evpl_rpc2_gss_limits   evpl_rpc2_gss_limits = {
+    .idle_s           = EVPL_RPC2_GSS_DEFAULT_IDLE_S,
+    .max_contexts     = EVPL_RPC2_GSS_DEFAULT_MAX,
+    .evict_min_idle_s = EVPL_RPC2_GSS_DEFAULT_EVICT_S,
+};
+static struct evpl_rpc2_gss_stats    evpl_rpc2_gss_stats_g;
+
+static uint64_t
+evpl_rpc2_gss_now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+} /* evpl_rpc2_gss_now_ns */
+
+SYMBOL_EXPORT void
+evpl_rpc2_gss_set_limits(const struct evpl_rpc2_gss_limits *limits)
+{
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+    evpl_rpc2_gss_limits.idle_s           = limits->idle_s ? limits->idle_s : EVPL_RPC2_GSS_DEFAULT_IDLE_S;
+    evpl_rpc2_gss_limits.max_contexts     = limits->max_contexts ? limits->max_contexts : EVPL_RPC2_GSS_DEFAULT_MAX;
+    evpl_rpc2_gss_limits.evict_min_idle_s = limits->evict_min_idle_s ? limits->evict_min_idle_s :
+        EVPL_RPC2_GSS_DEFAULT_EVICT_S;
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+} /* evpl_rpc2_gss_set_limits */
+
+SYMBOL_EXPORT void
+evpl_rpc2_gss_get_stats(struct evpl_rpc2_gss_stats *stats)
+{
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+    *stats      = evpl_rpc2_gss_stats_g;
+    stats->live = HASH_CNT(hh, evpl_rpc2_gss_table);
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+} /* evpl_rpc2_gss_get_stats */
 
 /*
  * Ceiling on a peer-minted context handle we will hold as a client.  The
@@ -1717,7 +1753,7 @@ evpl_rpc2_gss_ctx_lookup(uint32_t handle)
 } /* evpl_rpc2_gss_ctx_lookup */
 
 static struct evpl_rpc2_gss_context *
-evpl_rpc2_gss_ctx_create(struct evpl_rpc2_conn *conn)
+evpl_rpc2_gss_ctx_create(void)
 {
     struct evpl_rpc2_gss_context *ctx = evpl_zalloc(sizeof(*ctx));
 
@@ -1726,7 +1762,7 @@ evpl_rpc2_gss_ctx_create(struct evpl_rpc2_conn *conn)
         ctx->handle = ++evpl_rpc2_gss_next_handle;
     } while (ctx->handle == 0 || evpl_rpc2_gss_ctx_lookup(ctx->handle));
 
-    ctx->creator_conn = conn;
+    ctx->last_used_ns = evpl_rpc2_gss_now_ns();
     HASH_ADD(hh, evpl_rpc2_gss_table, handle, sizeof(ctx->handle), ctx);
     return ctx;
 } /* evpl_rpc2_gss_ctx_create */
@@ -1749,11 +1785,11 @@ evpl_rpc2_gss_ctx_destroy(
  * established on: the Linux client establishes contexts via rpc.gssd on a
  * short-lived dedicated connection, then presents the handle on the separate
  * (long-lived) NFS connection.  Reaping on the establishing connection's
- * disconnect would make every such handle unusable.  Contexts are instead
- * reclaimed on an explicit RPCSEC_GSS_DESTROY (which clients send on unmount).
+ * disconnect would make every such handle unusable.
  *
- * TODO: add a lifetime/idle-based GC to bound the footprint of contexts whose
- * client departs without sending DESTROY (e.g. a crashed client).
+ * Contexts outlive connections.  A context is reclaimed by DESTROY (which
+ * clients send on unmount), by expiry, by the idle sweep, or by eviction at
+ * the cap.
  */
 static void
 evpl_rpc2_gss_conn_cleanup(
@@ -2386,15 +2422,15 @@ evpl_rpc2_gss_handle_init(
 {
     struct evpl_rpc2_thread      *thread = request->thread;
     struct evpl                  *evpl   = thread->evpl;
-    struct evpl_rpc2_conn        *conn   = request->conn;
     struct evpl_rpc2_gss_context *ctx;
     uint8_t                       lenbuf[4];
     const uint8_t                *lp = lenbuf;
     uint32_t                      token_len, gss_major;
-    void                         *in_token  = NULL;
-    void                         *out_token = NULL;
-    size_t                        out_len   = 0;
-    int                           complete  = 0;
+    void                         *in_token   = NULL;
+    void                         *out_token  = NULL;
+    size_t                        out_len    = 0;
+    int                           complete   = 0;
+    uint32_t                      lifetime_s = EVPL_RPC2_GSS_INDEFINITE;
     int                           rc;
 
     if (!thread->gss_provider) {
@@ -2406,7 +2442,7 @@ evpl_rpc2_gss_handle_init(
 
     /* INIT starts a new context; CONTINUE_INIT resumes an existing one. */
     if (cred->proc == RPCSEC_GSS_INIT) {
-        ctx = evpl_rpc2_gss_ctx_create(conn);
+        ctx = evpl_rpc2_gss_ctx_create();
     } else {
         uint32_t handle = 0;
 
@@ -2444,6 +2480,7 @@ evpl_rpc2_gss_handle_init(
     rc = thread->gss_provider->accept(thread->gss_provider_arg, &ctx->gss_ctx,
                                       in_token, token_len,
                                       &out_token, &out_len, &complete,
+                                      &lifetime_s,
                                       ctx->principal, sizeof(ctx->principal));
     free(in_token);
 
@@ -2460,7 +2497,9 @@ evpl_rpc2_gss_handle_init(
 
     if (complete) {
         ctx->established = 1;
-        gss_major        = EVPL_GSS_S_COMPLETE;
+        ctx->expiry_ns   = lifetime_s == EVPL_RPC2_GSS_INDEFINITE ? 0 :
+            evpl_rpc2_gss_now_ns() + (uint64_t) lifetime_s * 1000000000ull;
+        gss_major = EVPL_GSS_S_COMPLETE;
         evpl_rpc2_info("rpcsec_gss: context established for principal '%s'",
                        ctx->principal);
     } else {
@@ -2480,9 +2519,7 @@ evpl_rpc2_gss_handle_init(
     return;
 
  ctx_problem:
-    if (cred->proc == RPCSEC_GSS_INIT) {
-        evpl_rpc2_gss_ctx_destroy(thread, ctx);
-    }
+    evpl_rpc2_gss_ctx_destroy(thread, ctx);   /* INIT and CONTINUE_INIT alike */
     evpl_mutex_unlock(&evpl_rpc2_gss_lock);
     evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
 } /* evpl_rpc2_gss_handle_init */

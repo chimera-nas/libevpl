@@ -191,6 +191,7 @@ unit_test_rpc2(server_late_reply hello_world.x server_late_reply.c)
 unit_test_rpc2(server_request_end hello_world.x server_request_end.c)
 unit_test_rpc2(server_conn_closing hello_world.x server_conn_closing.c)
 unit_test_rpc2(server_inspect hello_world.x server_inspect.c)
+unit_test_rpc2(server_gss_reap hello_world.x server_gss_reap.c gss_stub.c)
 
 # The queue depth series is named by thread and shared by the contexts on it.
 unit_test(rpc2 queue_depth_names queue_depth_names.c)
@@ -231,6 +232,7 @@ unit_test_rpc2_instance(server_late_reply STREAM_SOCKET_TCP 8108)
 unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
 unit_test_rpc2_instance(server_conn_closing STREAM_SOCKET_TCP 8120)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
+unit_test_rpc2_instance(server_gss_reap STREAM_SOCKET_TCP 8230)
 
 # One instance per service: the credential and verifier are common to all
 # three, but what rides on top of them is not, so a failure should name which.

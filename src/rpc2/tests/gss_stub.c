@@ -16,10 +16,17 @@
 
 #include "gss_stub.h"
 
-static int gss_stub_accept_mode = GSS_STUB_ACCEPT_COMPLETE;
-static int gss_stub_verify_mode = GSS_STUB_VERIFY_HONEST;
-static int gss_stub_mic_mode    = GSS_STUB_MIC_HONEST;
-static int gss_stub_wrap_mode   = GSS_STUB_WRAP_HONEST;
+static int      gss_stub_accept_mode = GSS_STUB_ACCEPT_COMPLETE;
+static int      gss_stub_verify_mode = GSS_STUB_VERIFY_HONEST;
+static int      gss_stub_mic_mode    = GSS_STUB_MIC_HONEST;
+static int      gss_stub_wrap_mode   = GSS_STUB_WRAP_HONEST;
+static uint32_t gss_stub_lifetime    = EVPL_RPC2_GSS_INDEFINITE;
+
+void
+gss_stub_set_lifetime(uint32_t seconds)
+{
+    gss_stub_lifetime = seconds;
+} /* gss_stub_set_lifetime */
 
 void
 gss_stub_set_behaviour(
@@ -162,6 +169,7 @@ gss_stub_accept(
     void      **out_token,
     size_t     *out_len,
     int        *complete,
+    uint32_t   *lifetime_s,
     char       *principal,
     size_t      principal_sz)
 {
@@ -207,7 +215,8 @@ gss_stub_accept(
         return 0;
     }
 
-    *complete = 1;
+    *complete   = 1;
+    *lifetime_s = gss_stub_lifetime;
     snprintf(principal, principal_sz, "stub@LIBEVPL.TEST");
     return 0;
 } /* gss_stub_accept */

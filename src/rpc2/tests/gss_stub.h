@@ -67,6 +67,13 @@ gss_stub_set_behaviour(
     int verify_mode,
     int mic_mode);
 
+/* Context lifetime every completing accept() reports, in seconds, until it
+ * is changed again (the setting is sticky; tests reset it themselves).
+ * EVPL_RPC2_GSS_INDEFINITE (the default) means the context never expires. */
+void
+gss_stub_set_lifetime(
+    uint32_t seconds);
+
 /* Independent of set_behaviour so a case can steer sealing without disturbing
  * the accept/verify/mic modes the rest of the suite relies on. */
 void

@@ -770,12 +770,13 @@ krb5_local_accept(
     void      **out_token,
     size_t     *out_len,
     int        *complete,
+    uint32_t   *lifetime_s,
     char       *principal,
     size_t      principal_sz)
 {
     struct krb5_local     *kl = arg;
     struct krb5_local_ctx *lc = *gss_ctx;
-    OM_uint32              maj, min, flags;
+    OM_uint32              maj, min, flags, time_rec = 0;
     gss_buffer_desc        in, out = GSS_C_EMPTY_BUFFER, nb = GSS_C_EMPTY_BUFFER;
     gss_name_t             src = GSS_C_NO_NAME;
 
@@ -793,7 +794,7 @@ krb5_local_accept(
 
     maj = gss_accept_sec_context(&min, &lc->ctx, kl->accept_cred, &in,
                                  GSS_C_NO_CHANNEL_BINDINGS, &src, NULL,
-                                 &out, &flags, NULL, NULL);
+                                 &out, &flags, &time_rec, NULL);
 
     if (GSS_ERROR(maj)) {
         /* A rejection may still carry a token the peer should see; rpc2
@@ -807,6 +808,11 @@ krb5_local_accept(
     }
 
     *complete = (maj == GSS_S_COMPLETE);
+
+    if (*complete) {
+        *lifetime_s = time_rec == GSS_C_INDEFINITE ?
+            EVPL_RPC2_GSS_INDEFINITE : (uint32_t) time_rec;
+    }
 
     if (*complete && src != GSS_C_NO_NAME) {
         if (gss_display_name(&min, src, &nb, NULL) == GSS_S_COMPLETE) {
