@@ -762,6 +762,26 @@ struct krb5_local_ctx {
 };
 
 static int
+krb5_local_context_time(
+    void     *arg,
+    void     *gss_ctx,
+    uint32_t *lifetime_s)
+{
+    struct krb5_local_ctx *lc = gss_ctx;
+    OM_uint32              maj, min, ttl = 0;
+
+    (void) arg;
+
+    maj = gss_context_time(&min, lc->ctx, &ttl);
+    if (GSS_ERROR(maj)) {
+        return -1;
+    }
+    *lifetime_s = ttl == GSS_C_INDEFINITE ?
+        EVPL_RPC2_GSS_INDEFINITE : (uint32_t) ttl;
+    return 0;
+} /* krb5_local_context_time */
+
+static int
 krb5_local_accept(
     void       *arg,
     void      **gss_ctx,
@@ -770,13 +790,12 @@ krb5_local_accept(
     void      **out_token,
     size_t     *out_len,
     int        *complete,
-    uint32_t   *lifetime_s,
     char       *principal,
     size_t      principal_sz)
 {
     struct krb5_local     *kl = arg;
     struct krb5_local_ctx *lc = *gss_ctx;
-    OM_uint32              maj, min, flags, time_rec = 0;
+    OM_uint32              maj, min, flags;
     gss_buffer_desc        in, out = GSS_C_EMPTY_BUFFER, nb = GSS_C_EMPTY_BUFFER;
     gss_name_t             src = GSS_C_NO_NAME;
 
@@ -794,7 +813,7 @@ krb5_local_accept(
 
     maj = gss_accept_sec_context(&min, &lc->ctx, kl->accept_cred, &in,
                                  GSS_C_NO_CHANNEL_BINDINGS, &src, NULL,
-                                 &out, &flags, &time_rec, NULL);
+                                 &out, &flags, NULL, NULL);
 
     if (GSS_ERROR(maj)) {
         /* A rejection may still carry a token the peer should see; rpc2
@@ -808,11 +827,6 @@ krb5_local_accept(
     }
 
     *complete = (maj == GSS_S_COMPLETE);
-
-    if (*complete) {
-        *lifetime_s = time_rec == GSS_C_INDEFINITE ?
-            EVPL_RPC2_GSS_INDEFINITE : (uint32_t) time_rec;
-    }
 
     if (*complete && src != GSS_C_NO_NAME) {
         if (gss_display_name(&min, src, &nb, NULL) == GSS_S_COMPLETE) {
@@ -1335,6 +1349,7 @@ static const struct evpl_rpc2_gss_provider krb5_local_vtable = {
     .verify_mic = krb5_local_p_verify_mic,
     .wrap       = krb5_local_p_wrap,
     .unwrap     = krb5_local_p_unwrap,
+    .context_time = krb5_local_context_time,
 #ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN
     .verify_mic_iov = krb5_local_p_verify_mic_iov,
 #endif /* ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN */
@@ -1350,6 +1365,7 @@ static const struct evpl_rpc2_gss_provider krb5_local_vtable_noiov = {
     .verify_mic = krb5_local_p_verify_mic,
     .wrap       = krb5_local_p_wrap,
     .unwrap     = krb5_local_p_unwrap,
+    .context_time = krb5_local_context_time,
     .destroy    = krb5_local_p_destroy,
 };
 

@@ -1225,7 +1225,6 @@ gss_answer_init_leg(
     size_t             out_len   = 0, mic_len = 0;
     uint32_t           off, cred_len, verf_len, token_len, window_be;
     char               principal[256];
-    uint32_t           lifetime_s = EVPL_RPC2_GSS_INDEFINITE;
 
     /* xid, mtype, rpcvers, prog, vers, proc, then the two opaque_auths. */
     off = 24;
@@ -1258,7 +1257,7 @@ gss_answer_init_leg(
 
     if (g_acc->accept(krb5_local_arg(g_kl), &g_acc_ctx, token, token_len,
                       &out_token, &out_len, complete,
-                      &lifetime_s, principal, sizeof(principal))) {
+                      principal, sizeof(principal))) {
         return -1;
     }
 

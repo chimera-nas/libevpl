@@ -68,10 +68,6 @@ struct evpl_rpc2_gss_provider {
      * *complete=1, fills `principal` with the authenticated source name
      * (NUL-terminated), and may still return a final output token.
      *
-     * On completion, *lifetime_s is the context lifetime in seconds from
-     * gss_accept_sec_context's time_rec, or EVPL_RPC2_GSS_INDEFINITE.  A
-     * provider that does not know sets it to EVPL_RPC2_GSS_INDEFINITE.
-     *
      * Returns 0 on success (continue or complete), -1 on a GSS error.
      */
     int (*accept)(
@@ -82,7 +78,6 @@ struct evpl_rpc2_gss_provider {
         void      **out_token,
         size_t     *out_len,
         int        *complete,
-        uint32_t   *lifetime_s,
         char       *principal,
         size_t      principal_sz);
 
@@ -185,6 +180,25 @@ struct evpl_rpc2_gss_provider {
         int                      niov,
         const void              *mic,
         size_t                   mic_len);
+
+    /* Optional: the remaining lifetime of an established context.
+     *
+     * Called once, when accept() reports completion, so that rpc2 can reap
+     * the context when it expires.  Set *lifetime_s to the seconds the
+     * context remains valid (gss_context_time, or the time_rec that
+     * gss_accept_sec_context returned) or to EVPL_RPC2_GSS_INDEFINITE.
+     * *lifetime_s is preset to EVPL_RPC2_GSS_INDEFINITE and is read only when
+     * this returns 0.  A lifetime of 0 expires the context at once: the next
+     * call on it is reaped on contact.  A provider that leaves this NULL, or
+     * whose call fails, gets contexts that never expire; the idle timeout
+     * and the table cap still apply.
+     *
+     * Returns 0 on success, non-zero on failure.
+     */
+    int  (*context_time)(
+        void     *provider_arg,
+        void     *gss_ctx,
+        uint32_t *lifetime_s);
 
     /* Destroy a context (gss_delete_sec_context). */
     void (*destroy)(

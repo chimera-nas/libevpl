@@ -74,6 +74,15 @@ void
 gss_stub_set_lifetime(
     uint32_t seconds);
 
+/* Make the stub's context_time() fail (nonzero) or work (0, the default). */
+void
+gss_stub_set_context_time_fails(
+    int fails);
+
+/* The stub provider without the optional context_time callback. */
+const struct evpl_rpc2_gss_provider *
+gss_stub_provider_without_lifetime(void);
+
 /* Number of times the server has called the provider's destroy() since the
  * process started.  Safe to read from any thread.  A reaped context must
  * account for exactly one. */

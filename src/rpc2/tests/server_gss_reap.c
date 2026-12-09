@@ -744,6 +744,38 @@ test_indefinite_lifetime_has_no_expiry(void)
                        "an indefinite context must not expire");
 } /* test_indefinite_lifetime_has_no_expiry */
 
+/* A provider that cannot report a lifetime gets contexts that never expire:
+ * one without the callback, and one whose callback fails.  The lifetime the
+ * stub would otherwise report is 1 s, so expiry would be seen within 2 s. */
+static void
+test_no_lifetime_from_provider_means_no_expiry(void)
+{
+    uint32_t h1, h2, h3, h4;
+
+    reap_reset(3600, 1);
+    evpl_rpc2_set_gss_provider(g_thread, gss_stub_provider_without_lifetime(),
+                               NULL);
+    reap_establish(&h1);
+    evpl_rpc2_set_gss_provider(g_thread, gss_stub_provider(), NULL);
+
+    gss_stub_set_context_time_fails(1);
+    reap_establish(&h2);
+    gss_stub_set_context_time_fails(0);
+    reap_establish(&h3);                           /* the control: 1 s */
+
+    reap_sleep_ms(1300);
+    reap_establish(&h4);                           /* the INIT sweep */
+    evpl_test_abort_if(reap_data_call(h1, 1) != OUT_SUCCESS,
+                       "a context from a provider with no context_time expired");
+    evpl_test_abort_if(reap_data_call(h2, 1) != OUT_SUCCESS,
+                       "a context whose context_time failed expired");
+    evpl_test_abort_if(reap_data_call(h3, 1) != OUT_CTXPROBLEM,
+                       "a context with a 1 s lifetime did not expire");
+    reap_destroy(h1, 2);
+    reap_destroy(h2, 2);
+    reap_destroy(h4, 1);
+} /* test_no_lifetime_from_provider_means_no_expiry */
+
 static void
 test_connection_close_does_not_reap(void)
 {
@@ -1731,6 +1763,8 @@ static const struct reap_test reap_tests[] = {
       test_active_context_is_not_reaped },
     { "indefinite_lifetime_has_no_expiry",
       test_indefinite_lifetime_has_no_expiry },
+    { "no_lifetime_from_provider_means_no_expiry",
+      test_no_lifetime_from_provider_means_no_expiry },
     { "connection_close_does_not_reap",
       test_connection_close_does_not_reap },
     { "reap_while_reply_pending_fails_cleanly",

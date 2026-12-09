@@ -2685,7 +2685,6 @@ evpl_rpc2_gss_handle_init(
     rc = thread->gss_provider->accept(thread->gss_provider_arg, &ctx->gss_ctx,
                                       in_token, token_len,
                                       &out_token, &out_len, &complete,
-                                      &lifetime_s,
                                       ctx->principal, sizeof(ctx->principal));
     free(in_token);
 
@@ -2705,6 +2704,13 @@ evpl_rpc2_gss_handle_init(
     }
 
     if (complete) {
+        /* The provider is asked for the lifetime only once the context is
+         * complete; one that cannot say gets a context that never expires. */
+        if (thread->gss_provider->context_time &&
+            thread->gss_provider->context_time(thread->gss_provider_arg,
+                                               ctx->gss_ctx, &lifetime_s)) {
+            lifetime_s = EVPL_RPC2_GSS_INDEFINITE;
+        }
         ctx->established = 1;
         ctx->expiry_ns   = lifetime_s == EVPL_RPC2_GSS_INDEFINITE ? 0 :
             evpl_rpc2_gss_now_ns() + (uint64_t) lifetime_s * 1000000000ull;
