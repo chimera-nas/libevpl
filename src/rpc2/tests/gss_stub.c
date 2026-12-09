@@ -356,7 +356,7 @@ gss_stub_destroy_count(void)
     return atomic_load(&gss_stub_destroys);
 } /* gss_stub_destroy_count */
 
-static int gss_stub_context_time_failing;
+static int              gss_stub_context_time_failing;
 
 void
 gss_stub_set_context_time_fails(int fails)
@@ -396,13 +396,13 @@ gss_stub_destroy(
 } /* gss_stub_destroy */
 
 static const struct evpl_rpc2_gss_provider gss_stub_vtable = {
-    .accept     = gss_stub_accept,
-    .get_mic    = gss_stub_get_mic,
-    .verify_mic = gss_stub_verify_mic,
-    .wrap       = gss_stub_wrap,
-    .unwrap     = gss_stub_unwrap,
+    .accept       = gss_stub_accept,
+    .get_mic      = gss_stub_get_mic,
+    .verify_mic   = gss_stub_verify_mic,
+    .wrap         = gss_stub_wrap,
+    .unwrap       = gss_stub_unwrap,
     .context_time = gss_stub_context_time,
-    .destroy    = gss_stub_destroy,
+    .destroy      = gss_stub_destroy,
 };
 
 /* The same provider without the optional context_time callback. */

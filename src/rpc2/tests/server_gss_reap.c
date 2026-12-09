@@ -329,6 +329,20 @@ reap_exchange(
     return reap_recv_reply(fd, results, results_len);
 } /* reap_exchange */
 
+static void
+reap_expect_destroys(
+    const char *what,
+    uint64_t    before,
+    uint64_t    expected)
+{
+    uint64_t after = gss_stub_destroy_count();
+
+    evpl_test_abort_if(after != before + expected,
+                       "%s: provider destroy called %llu time(s), expected %llu",
+                       what, (unsigned long long) (after - before),
+                       (unsigned long long) expected);
+} /* reap_expect_destroys */
+
 /* ------------------------------------------------------------------ *
 * RPCSEC_GSS message builders
 * ------------------------------------------------------------------ */
@@ -713,13 +727,17 @@ test_active_context_is_not_reaped(void)
     uint32_t handle, other, seq = 1;
     int      i;
 
-    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+    /* The idle timeout is 3 s and the context is touched every 300 ms, so a
+     * stall of up to 2.7 s on a loaded runner still leaves it active; the loop
+     * runs past the timeout so that the INIT sweep at the end would reap an
+     * unused context. */
+    reap_reset(3, EVPL_RPC2_GSS_INDEFINITE);
     reap_establish(&handle);
-    for (i = 0; i < 7; i++) {                      /* about 2 s of use */
+    for (i = 0; i < 12; i++) {                     /* about 3.6 s of use */
         reap_sleep_ms(300);
         evpl_test_abort_if(reap_data_call(handle, seq++) != OUT_SUCCESS,
                            "active context refused at step %d", i);
-        if (i == 5) {
+        if (i == 11) {
             /* An INIT sweeps, well past the idle timeout of an unused one.
              * Other tests' leftovers may be reaped here; only this context's
              * fate is asserted, by the calls that follow. */
@@ -745,8 +763,8 @@ test_indefinite_lifetime_has_no_expiry(void)
 } /* test_indefinite_lifetime_has_no_expiry */
 
 /* A provider that cannot report a lifetime gets contexts that never expire:
- * one without the callback, and one whose callback fails.  The lifetime the
- * stub would otherwise report is 1 s, so expiry would be seen within 2 s. */
+* one without the callback, and one whose callback fails.  The lifetime the
+* stub would otherwise report is 1 s, so expiry would be seen within 2 s. */
 static void
 test_no_lifetime_from_provider_means_no_expiry(void)
 {
@@ -775,6 +793,136 @@ test_no_lifetime_from_provider_means_no_expiry(void)
     reap_destroy(h2, 2);
     reap_destroy(h4, 1);
 } /* test_no_lifetime_from_provider_means_no_expiry */
+
+/*
+ * A handshake that asked for another leg and was abandoned has no expiry but
+ * is subject to the idle test; the sweep reclaims it and the provider's
+ * destroy runs exactly once on the partial context.
+ */
+static void
+test_abandoned_continue_needed_is_reaped_with_one_destroy(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    uint64_t                   d0;
+    uint32_t                   h, h2;
+
+    reap_purge();
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_CONTINUE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+    evpl_test_abort_if(reap_init_leg(g_fd, 0, NULL, TOKEN_GOOD, &h) !=
+                       OUT_SUCCESS, "the first leg failed");
+    gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                           GSS_STUB_MIC_HONEST);
+
+    evpl_rpc2_gss_get_stats(&s0);
+    d0 = gss_stub_destroy_count();
+    reap_sleep_ms(1300);
+    reap_establish(&h2);                           /* the INIT sweep */
+    evpl_rpc2_gss_get_stats(&s1);
+
+    evpl_test_abort_if(s1.reaped_idle != s0.reaped_idle + 1,
+                       "the abandoned handshake was not reaped as idle: "
+                       "%llu -> %llu", (unsigned long long) s0.reaped_idle,
+                       (unsigned long long) s1.reaped_idle);
+    reap_expect_destroys("an abandoned continue-needed context", d0, 1);
+
+    evpl_test_abort_if(reap_init_leg(g_fd, 1, &h, TOKEN_GOOD, NULL) !=
+                       OUT_CTXPROBLEM,
+                       "CONTINUE_INIT on the reaped handshake must answer "
+                       "CTXPROBLEM");
+    reap_expect_destroys("CONTINUE_INIT on a reaped handshake", d0, 1);
+    reap_destroy(h2, 1);
+    reap_limits(0, 0, 0);
+} /* test_abandoned_continue_needed_is_reaped_with_one_destroy */
+
+/*
+ * Last-used moves only for a request whose header MIC verified and that is not
+ * a replay.  Replayed and badly signed calls arrive on a context that would
+ * otherwise idle out; the context must still be reaped.
+ */
+static void
+test_replay_and_bad_mic_do_not_keep_a_context_alive(void)
+{
+    struct wirebuf msg;
+    uint32_t       h, h2;
+    int            i;
+
+    reap_purge();
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&h);
+    evpl_test_abort_if(reap_data_call(h, 1) != OUT_SUCCESS, "first call");
+
+    for (i = 0; i < 5; i++) {
+        reap_sleep_ms(300);
+
+        /* A call whose MIC does not verify: answered, and not counted.  The
+         * exchange completes before the mode is restored, so the server does
+         * not see any other call while verification is rejecting. */
+        gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_REJECT,
+                               GSS_STUB_MIC_HONEST);
+        build_gss_call(&msg, RPCSEC_GSS_DATA, h, 100 + i);
+        (void) reap_exchange(g_fd, &msg, NULL, NULL);
+        gss_stub_set_behaviour(GSS_STUB_ACCEPT_COMPLETE, GSS_STUB_VERIFY_HONEST,
+                               GSS_STUB_MIC_HONEST);
+
+        /* A replay of seq 1: dropped without a reply.  It is sent last, and
+         * the server handles it during the next sleep. */
+        build_gss_call(&msg, RPCSEC_GSS_DATA, h, 1);
+        evpl_test_abort_if(reap_send_call(g_fd, &msg), "replay send failed");
+    }
+
+    reap_establish(&h2);                           /* the INIT sweep */
+    evpl_test_abort_if(reap_data_call(h, 2) != OUT_CTXPROBLEM,
+                       "replayed or badly signed calls kept the context alive");
+    reap_destroy(h2, 1);
+    reap_limits(0, 0, 0);
+} /* test_replay_and_bad_mic_do_not_keep_a_context_alive */
+
+static void
+test_limits_defaults_and_get(void)
+{
+    struct evpl_rpc2_gss_limits l;
+
+    evpl_rpc2_gss_set_limits(NULL);
+    evpl_rpc2_gss_get_limits(&l);
+    evpl_test_abort_if(l.idle_s != 3600 || l.max_contexts != 65536 ||
+                       l.evict_min_idle_s != 60,
+                       "set_limits(NULL) must restore the defaults: %u %u %u",
+                       l.idle_s, l.max_contexts, l.evict_min_idle_s);
+
+    reap_limits(5, 0, 0);
+    evpl_rpc2_gss_get_limits(&l);
+    evpl_test_abort_if(l.idle_s != 5 || l.max_contexts != 65536 ||
+                       l.evict_min_idle_s != 60,
+                       "a zero field must select its default: %u %u %u",
+                       l.idle_s, l.max_contexts, l.evict_min_idle_s);
+
+    reap_limits(EVPL_RPC2_GSS_INDEFINITE, EVPL_RPC2_GSS_INDEFINITE, 0);
+    evpl_rpc2_gss_get_limits(&l);
+    evpl_test_abort_if(l.idle_s != EVPL_RPC2_GSS_INDEFINITE ||
+                       l.max_contexts != EVPL_RPC2_GSS_INDEFINITE,
+                       "INDEFINITE must be kept");
+    reap_limits(0, 0, 0);
+} /* test_limits_defaults_and_get */
+
+/* INDEFINITE idle_s turns idle reaping off. */
+static void
+test_indefinite_idle_disables_idle_reaping(void)
+{
+    uint32_t h1, h2;
+
+    reap_reset(EVPL_RPC2_GSS_INDEFINITE, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&h1);
+    reap_sleep_ms(1500);
+    reap_establish(&h2);                           /* the INIT sweep */
+    evpl_test_abort_if(reap_data_call(h1, 1) != OUT_SUCCESS,
+                       "idle reaping ran with idle_s set to INDEFINITE");
+    reap_destroy(h1, 2);
+    reap_destroy(h2, 1);
+    reap_limits(0, 0, 0);
+} /* test_indefinite_idle_disables_idle_reaping */
 
 static void
 test_connection_close_does_not_reap(void)
@@ -1170,6 +1318,12 @@ test_reap_while_reply_pending_fails_cleanly(void)
     g_held = NULL;
     evpl_test_abort_if(rc, "send_reply_GREET failed: %d", rc);
 
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.replies_dropped != s0.replies_dropped + 1,
+                       "the dropped reply was not counted: %llu -> %llu",
+                       (unsigned long long) s0.replies_dropped,
+                       (unsigned long long) s1.replies_dropped);
+
     /* The wrap failed, so the reply is dropped: it must not go out unwrapped
      * (that would be the results in the clear under krb5i/krb5p).  Nothing is
      * sent for it, so the next reply on the wire is the answer to the call
@@ -1183,28 +1337,34 @@ test_reap_while_reply_pending_fails_cleanly(void)
 } /* test_reap_while_reply_pending_fails_cleanly */
 
 #define RENEWALS      1000
-#define RENEWAL_BATCH 50          /* INITs between pauses; below the cap of 64 */
+#define RENEWAL_BATCH 40          /* INITs between pauses */
 #define RENEWAL_CAP   64
+#define LONG_LIVED    16          /* as many as one INIT's sweep examines */
 
 static void
 test_table_bounded_across_1000_renewals(void)
 {
     struct evpl_rpc2_gss_stats s0, s1;
     uint64_t                   established = 0, destroyed = 0;
-    uint32_t                   h, hl;
-    uint32_t                   long_seq = 1;
-    int                        i;
+    uint32_t                   h, hl[LONG_LIVED];
+    uint32_t                   long_seq[LONG_LIVED];
+    int                        i, j;
 
-    /* A context that never expires, kept at the head of the age list and
-     * touched every batch, so a sweep that restarts at the head each pass
-     * (no cursor) examines only it and starves.  The idle timeout is 10 s, far
-     * above the gap between touches (a batch of INITs plus the 1.05 s pause),
-     * so a slow or loaded host cannot idle it out; the renewed contexts leave
-     * by expiry, which does not depend on the idle timeout. */
+    /* LONG_LIVED contexts that never expire sit at the head of the age list,
+     * touched every batch.  An INIT's sweep examines 16 contexts, so a sweep
+     * that restarted at the head on every pass (no rolling cursor) would see
+     * only these, reap nothing, and never reach the renewals behind them: the
+     * table would fill to the cap.  The idle timeout is 10 s, far above the
+     * gap between touches (a batch of INITs plus the 1.05 s pause), so a slow
+     * or loaded host cannot idle them out; the renewed contexts leave by
+     * expiry, which does not depend on the idle timeout. */
     reap_purge();
     reap_limits(10, RENEWAL_CAP, 1);
     gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
-    reap_establish(&hl);
+    for (j = 0; j < LONG_LIVED; j++) {
+        reap_establish(&hl[j]);
+        long_seq[j] = 1;
+    }
     gss_stub_set_lifetime(1);
     evpl_rpc2_gss_get_stats(&s0);
 
@@ -1231,8 +1391,11 @@ test_table_bounded_across_1000_renewals(void)
             }
         }
         if (i % RENEWAL_BATCH == RENEWAL_BATCH - 1) {
-            evpl_test_abort_if(reap_data_call(hl, long_seq++) != OUT_SUCCESS,
-                               "the long-lived context was lost");
+            for (j = 0; j < LONG_LIVED; j++) {
+                evpl_test_abort_if(
+                    reap_data_call(hl[j], long_seq[j]++) != OUT_SUCCESS,
+                    "long-lived context %d was lost", j);
+            }
             reap_sleep_ms(1050);
         }
     }
@@ -1244,8 +1407,8 @@ test_table_bounded_across_1000_renewals(void)
     evpl_test_abort_if(s1.evicted != s0.evicted,
                        "eviction was needed: %llu",
                        (unsigned long long) (s1.evicted - s0.evicted));
-    /* Every context but the long-lived one is either live at the end (at most
-     * RENEWAL_CAP, which includes the long-lived one), destroyed by the test,
+    /* Every context but the long-lived ones is either live at the end (at most
+     * RENEWAL_CAP, which includes the long-lived ones), destroyed by the test,
      * or reaped.  So reaped >= RENEWALS - destroyed - RENEWAL_CAP. */
     evpl_test_abort_if(
         (s1.reaped_expired - s0.reaped_expired) +
@@ -1268,7 +1431,9 @@ test_table_bounded_across_1000_renewals(void)
         (unsigned long long) (s1.reaped_idle - s0.reaped_idle),
         (unsigned long long) (s1.evicted - s0.evicted));
 
-    reap_destroy(hl, long_seq);
+    for (j = 0; j < LONG_LIVED; j++) {
+        reap_destroy(hl[j], long_seq[j]);
+    }
     reap_purge();
 } /* test_table_bounded_across_1000_renewals */
 
@@ -1422,19 +1587,6 @@ test_timer_sweep_reaps_without_init(void)
 * from an empty table, so the only contexts that can be reaped are its own.
 * ------------------------------------------------------------------ */
 
-static void
-reap_expect_destroys(
-    const char *what,
-    uint64_t    before,
-    uint64_t    expected)
-{
-    uint64_t after = gss_stub_destroy_count();
-
-    evpl_test_abort_if(after != before + expected,
-                       "%s: provider destroy called %llu time(s), expected %llu",
-                       what, (unsigned long long) (after - before),
-                       (unsigned long long) expected);
-} /* reap_expect_destroys */
 
 /* A DESTROY whose outcome the caller wants rather than demands. */
 static int
@@ -1765,6 +1917,13 @@ static const struct reap_test reap_tests[] = {
       test_indefinite_lifetime_has_no_expiry },
     { "no_lifetime_from_provider_means_no_expiry",
       test_no_lifetime_from_provider_means_no_expiry },
+    { "abandoned_continue_needed_is_reaped_with_one_destroy",
+      test_abandoned_continue_needed_is_reaped_with_one_destroy },
+    { "replay_and_bad_mic_do_not_keep_a_context_alive",
+      test_replay_and_bad_mic_do_not_keep_a_context_alive },
+    { "limits_defaults_and_get",                               test_limits_defaults_and_get },
+    { "indefinite_idle_disables_idle_reaping",
+      test_indefinite_idle_disables_idle_reaping },
     { "connection_close_does_not_reap",
       test_connection_close_does_not_reap },
     { "reap_while_reply_pending_fails_cleanly",

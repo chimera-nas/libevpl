@@ -241,7 +241,7 @@ unit_test_rpc2_instance(server_gss_reap STREAM_SOCKET_TCP 8230)
 unit_test_rpc2_instance(server_gss_reap_mt STREAM_SOCKET_TCP 8231)
 endif()
 # The reaping cases wait out real one-second lifetimes and idle timeouts; the
-# renewal test alone sleeps ~20 s, and ASan runs are slower, so allow 120 s.
+# renewal test alone sleeps ~20 s, and ASan and macOS runs are slower, so allow 240 s.
 if(NOT WIN32)
 foreach(mech ${EVPL_MECHANISMS})
     set_tests_properties(libevpl/rpc2/server_gss_reap_STREAM_SOCKET_TCP_${mech}

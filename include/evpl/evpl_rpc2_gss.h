@@ -173,7 +173,7 @@ struct evpl_rpc2_gss_provider {
      *
      * Returns 0 when the MIC verifies, non-zero otherwise.
      */
-    int  (*verify_mic_iov)(
+    int (*verify_mic_iov)(
         void                    *provider_arg,
         void                    *gss_ctx,
         const struct evpl_iovec *iov,
@@ -275,6 +275,12 @@ evpl_rpc2_gss_client_destroy(
  * flavor-6 calls are then rejected with AUTH_REJECTEDCRED.
  *
  * The provider vtable and provider_arg must outlive the thread.
+ *
+ * Contexts are shared by every rpc2 thread and outlive the thread that made
+ * them.  A sweep, an eviction or a reap on contact destroys a context through
+ * the provider of whichever thread is running, so every rpc2 thread must
+ * register the same provider, or an equivalent one with interchangeable
+ * provider_arg.
  */
 EVPL_RPC2_API void
 evpl_rpc2_set_gss_provider(
@@ -284,12 +290,21 @@ evpl_rpc2_set_gss_provider(
 
 /*
  * Bounds on the server-side context table.  The table is process-global, so
- * these apply to every rpc2 thread.  A zero field selects its default.
+ * these apply to every rpc2 thread.  A zero field selects its default, and
+ * evpl_rpc2_gss_set_limits(NULL) restores all three defaults; to turn idle
+ * reaping or the cap off, set the field to EVPL_RPC2_GSS_INDEFINITE.
+ *
  * The cap bounds growth; it does not shrink an existing table.  Lowering it
  * below the live count takes effect as contexts leave.
+ *
+ * Reaping is lazy.  idle_s is a lower bound: a context unused at least that
+ * long is reaped when a sweep reaches it, which can be much later.  Each INIT
+ * examines 16 contexts, and each rpc2 thread examines up to 1024 every 60 s,
+ * so at the default cap one thread needs about an hour to cover a full table.
+ * A call that arrives on a context past its expiry is reaped at once.
  */
 struct evpl_rpc2_gss_limits {
-    uint32_t idle_s;            /* reap a context unused this long */
+    uint32_t idle_s;            /* reap a context unused at least this long */
     uint32_t max_contexts;      /* table cap */
     uint32_t evict_min_idle_s;  /* at the cap, evict only a context idle this long */
 };
@@ -301,11 +316,18 @@ struct evpl_rpc2_gss_stats {
     uint64_t reaped_idle;
     uint64_t evicted;
     uint64_t refused;           /* INITs refused at the cap */
+    uint64_t replies_dropped;   /* krb5i/krb5p replies not sent: wrap failed */
 };
 
 EVPL_RPC2_API void
 evpl_rpc2_gss_set_limits(
     const struct evpl_rpc2_gss_limits *limits);
+
+/* The limits in effect now, so one field can be changed without resetting
+ * the other two. */
+EVPL_RPC2_API void
+evpl_rpc2_gss_get_limits(
+    struct evpl_rpc2_gss_limits *limits);
 
 EVPL_RPC2_API void
 evpl_rpc2_gss_get_stats(

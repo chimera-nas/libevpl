@@ -1344,11 +1344,11 @@ krb5_local_initiator_provider(void)
 } /* krb5_local_initiator_provider */
 
 static const struct evpl_rpc2_gss_provider krb5_local_vtable = {
-    .accept     = krb5_local_accept,
-    .get_mic    = krb5_local_p_get_mic,
-    .verify_mic = krb5_local_p_verify_mic,
-    .wrap       = krb5_local_p_wrap,
-    .unwrap     = krb5_local_p_unwrap,
+    .accept       = krb5_local_accept,
+    .get_mic      = krb5_local_p_get_mic,
+    .verify_mic   = krb5_local_p_verify_mic,
+    .wrap         = krb5_local_p_wrap,
+    .unwrap       = krb5_local_p_unwrap,
     .context_time = krb5_local_context_time,
 #ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN
     .verify_mic_iov = krb5_local_p_verify_mic_iov,
@@ -1360,13 +1360,13 @@ static const struct evpl_rpc2_gss_provider krb5_local_vtable = {
  * drive rpc2's gathering fallback on a host that does have the IOV
  * extension -- otherwise which path runs is a property of the build. */
 static const struct evpl_rpc2_gss_provider krb5_local_vtable_noiov = {
-    .accept     = krb5_local_accept,
-    .get_mic    = krb5_local_p_get_mic,
-    .verify_mic = krb5_local_p_verify_mic,
-    .wrap       = krb5_local_p_wrap,
-    .unwrap     = krb5_local_p_unwrap,
+    .accept       = krb5_local_accept,
+    .get_mic      = krb5_local_p_get_mic,
+    .verify_mic   = krb5_local_p_verify_mic,
+    .wrap         = krb5_local_p_wrap,
+    .unwrap       = krb5_local_p_unwrap,
     .context_time = krb5_local_context_time,
-    .destroy    = krb5_local_p_destroy,
+    .destroy      = krb5_local_p_destroy,
 };
 
 const struct evpl_rpc2_gss_provider *
