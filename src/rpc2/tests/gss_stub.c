@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #include "evpl/evpl.h"
 #include "evpl/evpl_rpc2_gss.h"
@@ -349,12 +350,12 @@ gss_stub_unwrap(
     return 0;
 } /* gss_stub_unwrap */
 
-static uint64_t gss_stub_destroys;
+static _Atomic uint64_t gss_stub_destroys;
 
 uint64_t
 gss_stub_destroy_count(void)
 {
-    return __atomic_load_n(&gss_stub_destroys, __ATOMIC_SEQ_CST);
+    return atomic_load(&gss_stub_destroys);
 } /* gss_stub_destroy_count */
 
 static void
@@ -364,7 +365,7 @@ gss_stub_destroy(
 {
     struct gss_stub_ctx *ctx = gss_ctx;
 
-    __atomic_fetch_add(&gss_stub_destroys, 1, __ATOMIC_SEQ_CST);
+    atomic_fetch_add(&gss_stub_destroys, 1);
 
     if (ctx && ctx->magic == GSS_STUB_MAGIC) {
         ctx->magic = 0;
