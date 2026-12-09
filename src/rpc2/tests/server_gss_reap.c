@@ -1164,11 +1164,13 @@ test_table_bounded_across_1000_renewals(void)
     int                        i;
 
     /* A context that never expires, kept at the head of the age list and
-    * touched every batch, so a sweep that restarts at the head each pass
-    * (no cursor) examines only it and starves.  The idle timeout is 2 s so
-    * the touch, a batch plus the 1.05 s pause earlier, keeps it live. */
+     * touched every batch, so a sweep that restarts at the head each pass
+     * (no cursor) examines only it and starves.  The idle timeout is 10 s, far
+     * above the gap between touches (a batch of INITs plus the 1.05 s pause),
+     * so a slow or loaded host cannot idle it out; the renewed contexts leave
+     * by expiry, which does not depend on the idle timeout. */
     reap_purge();
-    reap_limits(2, RENEWAL_CAP, 1);
+    reap_limits(10, RENEWAL_CAP, 1);
     gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
     reap_establish(&hl);
     gss_stub_set_lifetime(1);
