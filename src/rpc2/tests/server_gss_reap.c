@@ -129,14 +129,20 @@ now_ms(void)
     return (uint64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 } /* now_ms */
 
-/* Pump the event loop for `ms` milliseconds of wall time.  Each pass blocks
- * for at most REAP_POLL_MS (thread config wait_ms), so this neither hangs on
- * an idle loop nor spins. */
+/* Let `ms` milliseconds pass for the context table: the clock that expiry and
+ * idle times are measured against moves forward at once (a test hook), and the
+ * event loop is pumped for a short real time so the server handles what is
+ * queued.  Each pass blocks for at most REAP_POLL_MS (thread config wait_ms),
+ * so this neither hangs on an idle loop nor spins.  Real waiting remains only
+ * where a real timer must fire. */
 static void
 reap_sleep_ms(unsigned int ms)
 {
-    uint64_t deadline = now_ms() + ms;
+    /* Time passes for the context table at once; the loop below only gives
+     * the server a moment to handle what is queued (a close, a replay). */
+    uint64_t deadline = now_ms() + (ms < 50 ? ms : 50);
 
+    evpl_rpc2_gss_test_advance_clock((uint64_t) ms * 1000000ull);
     while (now_ms() < deadline) {
         test_mbt_continue(g_evpl);
     }
@@ -1552,6 +1558,7 @@ test_timer_sweep_reaps_without_init(void)
     evpl_rpc2_set_gss_provider(t2, gss_stub_provider(), NULL);
 
     /* Let the timer clear what earlier tests left behind. */
+    reap_sleep_ms(1100);
     reap_wait_live_zero(10000);
     evpl_rpc2_gss_get_stats(&s0);
     evpl_test_abort_if(s0.live != 0,
@@ -1561,6 +1568,7 @@ test_timer_sweep_reaps_without_init(void)
     reap_establish(&h);
     evpl_rpc2_gss_get_stats(&s1);
     evpl_test_abort_if(s1.live != 1, "established context not counted");
+    reap_sleep_ms(1100);                           /* idle, in context time */
     reap_wait_live_zero(10000);
     evpl_rpc2_gss_get_stats(&s1);
     evpl_test_abort_if(s1.live != 0,
@@ -1677,6 +1685,7 @@ test_destroy_once_when_reaped_by_timer(void)
 
     d0 = gss_stub_destroy_count();
     reap_establish(&h);
+    reap_sleep_ms(1100);                           /* idle, in context time */
     reap_wait_live_zero(10000);
     evpl_rpc2_gss_get_stats(&s);
     evpl_test_abort_if(s.live != 0, "timer did not reap: live %llu",

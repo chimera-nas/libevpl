@@ -68,7 +68,7 @@
 #define SERVER_THREADS       3
 #define CLIENT_THREADS       6
 #define MAX_HANDLES          4          /* per client; 24 live contexts > cap */
-#define CHURN_MS             8000
+#define CHURN_MS             3000
 #define CAP                  8
 #define IDLE_S               2          /* above the floor, or eviction never fires */
 #define EVICT_S              1
@@ -525,7 +525,11 @@ client_thread(void *arg)
              * so other threads' INITs find them evictable and the sweeps find
              * them reapable, then probes them.  Whatever happened to them,
              * the answer is success or CTXPROBLEM. */
-            pause_ms((rnd(w) & 1) ? 1300 : 2300);
+            /* Time passes for the table at once (a test hook); the pause
+             * only lets the other threads run meanwhile. */
+            evpl_rpc2_gss_test_advance_clock(
+                (uint64_t) ((rnd(w) & 1) ? 1300 : 2300) * 1000000ull);
+            pause_ms(20);
             for (k = n - 1; k >= 0; k--) {
                 build_gss_call(&msg, w->xid++, RPCSEC_GSS_DATA, handle[k],
                                seq[k]++);
@@ -770,7 +774,10 @@ main(
     evpl_test_abort_if(st.live > CAP, "live %llu exceeds the cap at quiescence",
                        LLU(st.live));
 
-    /* Nothing arrives and nothing is called: the timers alone drain it. */
+    /* Nothing arrives and nothing is called: the timers alone drain it, once
+     * every context is past its lifetime and idle timeout. */
+    evpl_rpc2_gss_test_advance_clock(
+        (uint64_t) (IDLE_S + LIFETIME_S + 1) * 1000000000ull);
     deadline = now_ms() + 60000;
     for (;;) {
         evpl_rpc2_gss_get_stats(&st);

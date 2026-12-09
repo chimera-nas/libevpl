@@ -329,6 +329,16 @@ EVPL_RPC2_API void
 evpl_rpc2_gss_get_limits(
     struct evpl_rpc2_gss_limits *limits);
 
+/*
+ * For tests only.  Moves the clock that expiry and idle times are measured
+ * against forward by `ns`, so a test can let a lifetime or an idle timeout
+ * lapse without sleeping.  The clock never moves back.  Not part of the
+ * supported interface; applications must not call it.
+ */
+EVPL_RPC2_API void
+evpl_rpc2_gss_test_advance_clock(
+    uint64_t ns);
+
 EVPL_RPC2_API void
 evpl_rpc2_gss_get_stats(
     struct evpl_rpc2_gss_stats *stats);

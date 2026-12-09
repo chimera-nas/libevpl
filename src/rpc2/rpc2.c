@@ -1534,14 +1534,25 @@ static struct evpl_rpc2_gss_limits   evpl_rpc2_gss_limits = {
 };
 static struct evpl_rpc2_gss_stats    evpl_rpc2_gss_stats_g;
 
+/* Added to the context clock by evpl_rpc2_gss_test_advance_clock(), so that
+ * a test can let a context's lifetime or idle timeout lapse without waiting. */
+static _Atomic uint64_t              evpl_rpc2_gss_clock_offset_ns;
+
 static uint64_t
 evpl_rpc2_gss_now_ns(void)
 {
     struct timespec ts;
 
     evpl_clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec +
+           atomic_load(&evpl_rpc2_gss_clock_offset_ns);
 } /* evpl_rpc2_gss_now_ns */
+
+SYMBOL_EXPORT void
+evpl_rpc2_gss_test_advance_clock(uint64_t ns)
+{
+    atomic_fetch_add(&evpl_rpc2_gss_clock_offset_ns, ns);
+} /* evpl_rpc2_gss_test_advance_clock */
 
 /*
  * Log at most once per EVPL_RPC2_GSS_LOG_INTERVAL_NS for each call site slot,
