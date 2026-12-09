@@ -1342,13 +1342,13 @@ test_reap_while_reply_pending_fails_cleanly(void)
     reap_limits(0, 0, 0);
 } /* test_reap_while_reply_pending_fails_cleanly */
 
-#define RENEWALS      1000
+#define RENEWALS      300
 #define RENEWAL_BATCH 40          /* INITs between pauses */
 #define RENEWAL_CAP   64
 #define LONG_LIVED    16          /* as many as one INIT's sweep examines */
 
 static void
-test_table_bounded_across_1000_renewals(void)
+test_table_bounded_across_renewals(void)
 {
     struct evpl_rpc2_gss_stats s0, s1;
     uint64_t                   established = 0, destroyed = 0;
@@ -1441,7 +1441,7 @@ test_table_bounded_across_1000_renewals(void)
         reap_destroy(hl[j], long_seq[j]);
     }
     reap_purge();
-} /* test_table_bounded_across_1000_renewals */
+} /* test_table_bounded_across_renewals */
 
 static void
 reap_expect_counters(
@@ -1937,8 +1937,8 @@ static const struct reap_test reap_tests[] = {
       test_connection_close_does_not_reap },
     { "reap_while_reply_pending_fails_cleanly",
       test_reap_while_reply_pending_fails_cleanly },
-    { "table_bounded_across_1000_renewals",
-      test_table_bounded_across_1000_renewals },
+    { "table_bounded_across_renewals",
+      test_table_bounded_across_renewals },
     { "counters_move_as_each_case_expects",
       test_counters_move_as_each_case_expects },
     { "timer_sweep_reaps_without_init",

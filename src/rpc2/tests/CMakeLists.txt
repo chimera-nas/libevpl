@@ -242,13 +242,15 @@ unit_test_rpc2_instance(server_gss_reap_mt STREAM_SOCKET_TCP 8231)
 endif()
 # The reaping tests move the context clock forward instead of sleeping (see
 # evpl_rpc2_gss_test_advance_clock); only the timer sweeps and the threaded
-# churn use real time, so they run in a few seconds and a short bound is enough.
+# churn use real time.  The single-thread test makes ~500 round trips, each a
+# few event-loop passes, which is slow on the select backend on macOS, so the
+# bound leaves room for that.
 if(NOT WIN32)
 foreach(mech ${EVPL_MECHANISMS})
     set_tests_properties(libevpl/rpc2/server_gss_reap_STREAM_SOCKET_TCP_${mech}
-                         PROPERTIES TIMEOUT 60)
+                         PROPERTIES TIMEOUT 120)
     set_tests_properties(libevpl/rpc2/server_gss_reap_mt_STREAM_SOCKET_TCP_${mech}
-                         PROPERTIES TIMEOUT 60)
+                         PROPERTIES TIMEOUT 120)
 endforeach()
 endif()
 
