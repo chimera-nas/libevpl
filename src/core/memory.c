@@ -56,14 +56,14 @@ evpl_free(void *p)
 } /* evpl_free */
 SYMBOL_EXPORT void *
 evpl_realloc(
-    void        *p,
-    unsigned int n)
+    void  *p,
+    size_t n)
 {
     struct evpl_allocation *header;
     void                   *result;
 
     if (!p) {
-        return evpl_malloc(n);
+        return evpl_allocate(n, 16);   /* not evpl_malloc(): it takes 32 bits */
     }
     if (!n) {
         evpl_free(p); return NULL;
@@ -115,13 +115,13 @@ evpl_calloc(
 
 SYMBOL_EXPORT void *
 evpl_realloc(
-    void        *p,
-    unsigned int size)
+    void  *p,
+    size_t size)
 {
     void *np = realloc(p, size);
 
     if (!np && size) {
-        evpl_core_fatal("Failed to reallocate %u bytes\n", size);
+        evpl_core_fatal("Failed to reallocate %zu bytes\n", size);
     }
 
     return np;

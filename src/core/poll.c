@@ -6,11 +6,17 @@
 #include "core/poll.h"
 #include "macros.h"
 
+#include <string.h>
+
 /*
  * A poll slot IS the handle evpl_add_poll() hands back, and every registered
  * poller on this thread is holding one.  So a slot must never change owner:
  * removal tombstones it (callback NULL, skipped by the dispatch loops) and
  * add reuses a tombstone before extending the array.
+ *
+ * For the same reason each slot is its own allocation and the array holds
+ * pointers to them: growing the array past its initial size moves the
+ * pointers, never the slots, so no handle already given out changes.
  *
  * Compacting instead -- moving the tail entry into the removed slot -- silently
  * repoints some other poller's handle at a different poller.  Its own later
@@ -32,14 +38,27 @@ evpl_add_poll(
     int               i;
 
     for (i = 0; i < evpl->num_poll; ++i) {
-        if (evpl->poll[i].callback == NULL) {
-            poll = &evpl->poll[i];
+        if (evpl->poll[i]->callback == NULL) {
+            poll = evpl->poll[i];
             break;
         }
     }
 
     if (!poll) {
-        poll = &evpl->poll[evpl->num_poll++];
+        if (evpl->num_poll == evpl->max_poll) {
+            evpl->poll = evpl_realloc(evpl->poll,
+                                      2 * evpl->max_poll * sizeof(struct evpl_poll *));
+            memset(evpl->poll + evpl->max_poll, 0,
+                   evpl->max_poll * sizeof(struct evpl_poll *));
+            evpl->max_poll *= 2;
+        }
+
+        /* A slot past num_poll may survive from an earlier poller; reuse it. */
+        if (!evpl->poll[evpl->num_poll]) {
+            evpl->poll[evpl->num_poll] = evpl_zalloc(sizeof(struct evpl_poll));
+        }
+
+        poll = evpl->poll[evpl->num_poll++];
     }
 
     poll->prepare_callback = NULL;
@@ -73,7 +92,7 @@ evpl_remove_poll(
     /* Reclaim trailing tombstones so num_poll -- which also answers "does this
      * thread poll at all?" -- returns to zero once the last poller leaves. */
     while (evpl->num_poll > 0 &&
-           evpl->poll[evpl->num_poll - 1].callback == NULL) {
+           evpl->poll[evpl->num_poll - 1]->callback == NULL) {
         evpl->num_poll--;
     }
 } /* evpl_remove_poll */

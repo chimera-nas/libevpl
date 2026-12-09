@@ -243,6 +243,15 @@ evpl_xlio_socket_check_active(
     if ((s->write_interest && s->writable) ||
         s->readable) {
 
+        /* Grow rather than write past the end.  The dispatch loop re-reads
+         * the list by index, so growing it from a callback is safe. */
+        if (xlio->num_active_sockets == xlio->max_active_sockets) {
+            xlio->max_active_sockets *= 2;
+            xlio->active_sockets      = evpl_realloc(xlio->active_sockets,
+                                                     xlio->max_active_sockets *
+                                                     sizeof(struct evpl_xlio_socket *));
+        }
+
         xlio->active_sockets[xlio->num_active_sockets++] = s;
 
         s->active = 1;

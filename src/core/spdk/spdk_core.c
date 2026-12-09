@@ -143,7 +143,7 @@ evpl_core_spdk_pump(struct evpl_core *evc)
     uint64_t activity = evpl->activity;
     if (evpl->poll_mode) {
         for (int i = 0; i < evpl->num_poll; i++) {
-            struct evpl_poll *poll = &evpl->poll[i];
+            struct evpl_poll *poll = evpl->poll[i];
             if (poll->callback) {
                 poll->callback(evpl, poll->private_data);
             }

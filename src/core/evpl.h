@@ -197,7 +197,7 @@ struct evpl {
     uint64_t                      last_activity;
     uint64_t                      poll_iterations;
 
-    struct evpl_poll             *poll;
+    struct evpl_poll            **poll;     /* slots never move: each is a handle */
     int                           num_poll;
     int                           max_poll;
 
@@ -367,8 +367,8 @@ EVPL_API void * evpl_calloc(
     unsigned int n,
     unsigned int size);
 EVPL_API void * evpl_realloc(
-    void        *p,
-    unsigned int size);
+    void  *p,
+    size_t size);
 EVPL_API void * evpl_valloc(
     unsigned int size,
     unsigned int alignment);
