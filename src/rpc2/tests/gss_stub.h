@@ -67,6 +67,30 @@ gss_stub_set_behaviour(
     int verify_mode,
     int mic_mode);
 
+/* Context lifetime every completing accept() reports, in seconds, until it
+ * is changed again (the setting is sticky; tests reset it themselves).
+ * EVPL_RPC2_GSS_INDEFINITE (the default) means the context never expires. */
+void
+gss_stub_set_lifetime(
+    uint32_t seconds);
+
+/* Make the stub's context_time() fail (nonzero) or work (0, the default). */
+void
+gss_stub_set_context_time_fails(
+    int fails);
+
+/* The stub provider without the optional context_time callback. */
+const struct evpl_rpc2_gss_provider *
+gss_stub_provider_without_lifetime(
+    void);
+
+/* Number of times the server has called the provider's destroy() since the
+ * process started.  Safe to read from any thread.  A reaped context must
+ * account for exactly one. */
+uint64_t
+gss_stub_destroy_count(
+    void);
+
 /* Independent of set_behaviour so a case can steer sealing without disturbing
  * the accept/verify/mic modes the rest of the suite relies on. */
 void

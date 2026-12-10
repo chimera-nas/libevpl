@@ -10,16 +10,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #include "evpl/evpl.h"
 #include "evpl/evpl_rpc2_gss.h"
 
 #include "gss_stub.h"
 
-static int gss_stub_accept_mode = GSS_STUB_ACCEPT_COMPLETE;
-static int gss_stub_verify_mode = GSS_STUB_VERIFY_HONEST;
-static int gss_stub_mic_mode    = GSS_STUB_MIC_HONEST;
-static int gss_stub_wrap_mode   = GSS_STUB_WRAP_HONEST;
+static int      gss_stub_accept_mode = GSS_STUB_ACCEPT_COMPLETE;
+static int      gss_stub_verify_mode = GSS_STUB_VERIFY_HONEST;
+static int      gss_stub_mic_mode    = GSS_STUB_MIC_HONEST;
+static int      gss_stub_wrap_mode   = GSS_STUB_WRAP_HONEST;
+static uint32_t gss_stub_lifetime    = EVPL_RPC2_GSS_INDEFINITE;
+
+void
+gss_stub_set_lifetime(uint32_t seconds)
+{
+    gss_stub_lifetime = seconds;
+} /* gss_stub_set_lifetime */
 
 void
 gss_stub_set_behaviour(
@@ -340,12 +348,46 @@ gss_stub_unwrap(
     return 0;
 } /* gss_stub_unwrap */
 
+static _Atomic uint64_t gss_stub_destroys;
+
+uint64_t
+gss_stub_destroy_count(void)
+{
+    return atomic_load(&gss_stub_destroys);
+} /* gss_stub_destroy_count */
+
+static int              gss_stub_context_time_failing;
+
+void
+gss_stub_set_context_time_fails(int fails)
+{
+    gss_stub_context_time_failing = fails;
+} /* gss_stub_set_context_time_fails */
+
+static int
+gss_stub_context_time(
+    void     *provider_arg,
+    void     *gss_ctx,
+    uint32_t *lifetime_s)
+{
+    (void) provider_arg;
+    (void) gss_ctx;
+    if (gss_stub_context_time_failing) {
+        *lifetime_s = 0; /* a failing provider's output must be ignored */
+        return -1;
+    }
+    *lifetime_s = gss_stub_lifetime;
+    return 0;
+} /* gss_stub_context_time */
+
 static void
 gss_stub_destroy(
     void *provider_arg,
     void *gss_ctx)
 {
     struct gss_stub_ctx *ctx = gss_ctx;
+
+    atomic_fetch_add(&gss_stub_destroys, 1);
 
     if (ctx && ctx->magic == GSS_STUB_MAGIC) {
         ctx->magic = 0;
@@ -354,6 +396,17 @@ gss_stub_destroy(
 } /* gss_stub_destroy */
 
 static const struct evpl_rpc2_gss_provider gss_stub_vtable = {
+    .accept       = gss_stub_accept,
+    .get_mic      = gss_stub_get_mic,
+    .verify_mic   = gss_stub_verify_mic,
+    .wrap         = gss_stub_wrap,
+    .unwrap       = gss_stub_unwrap,
+    .context_time = gss_stub_context_time,
+    .destroy      = gss_stub_destroy,
+};
+
+/* The same provider without the optional context_time callback. */
+static const struct evpl_rpc2_gss_provider gss_stub_vtable_nolife = {
     .accept     = gss_stub_accept,
     .get_mic    = gss_stub_get_mic,
     .verify_mic = gss_stub_verify_mic,
@@ -361,6 +414,12 @@ static const struct evpl_rpc2_gss_provider gss_stub_vtable = {
     .unwrap     = gss_stub_unwrap,
     .destroy    = gss_stub_destroy,
 };
+
+const struct evpl_rpc2_gss_provider *
+gss_stub_provider_without_lifetime(void)
+{
+    return &gss_stub_vtable_nolife;
+} /* gss_stub_provider_without_lifetime */
 
 const struct evpl_rpc2_gss_provider *
 gss_stub_provider(void)

@@ -191,6 +191,11 @@ unit_test_rpc2(server_late_reply hello_world.x server_late_reply.c)
 unit_test_rpc2(server_request_end hello_world.x server_request_end.c)
 unit_test_rpc2(server_conn_closing hello_world.x server_conn_closing.c)
 unit_test_rpc2(server_inspect hello_world.x server_inspect.c)
+# These two use POSIX threads, setenv and nanosleep, so they are not built on Windows.
+if(NOT WIN32)
+unit_test_rpc2(server_gss_reap hello_world.x server_gss_reap.c gss_stub.c)
+unit_test_rpc2(server_gss_reap_mt hello_world.x server_gss_reap_mt.c gss_stub.c)
+endif()
 
 # The queue depth series is named by thread and shared by the contexts on it.
 unit_test(rpc2 queue_depth_names queue_depth_names.c)
@@ -231,6 +236,23 @@ unit_test_rpc2_instance(server_late_reply STREAM_SOCKET_TCP 8108)
 unit_test_rpc2_instance(server_request_end STREAM_SOCKET_TCP 8109)
 unit_test_rpc2_instance(server_conn_closing STREAM_SOCKET_TCP 8120)
 unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
+if(NOT WIN32)
+unit_test_rpc2_instance(server_gss_reap STREAM_SOCKET_TCP 8230)
+unit_test_rpc2_instance(server_gss_reap_mt STREAM_SOCKET_TCP 8231)
+endif()
+# The reaping tests move the context clock forward instead of sleeping (see
+# evpl_rpc2_gss_test_advance_clock); only the timer sweeps and the threaded
+# churn use real time.  The single-thread test makes ~500 round trips, each a
+# few event-loop passes, which is slow on the select backend on macOS, so the
+# bound leaves room for that.
+if(NOT WIN32)
+foreach(mech ${EVPL_MECHANISMS})
+    set_tests_properties(libevpl/rpc2/server_gss_reap_STREAM_SOCKET_TCP_${mech}
+                         PROPERTIES TIMEOUT 120)
+    set_tests_properties(libevpl/rpc2/server_gss_reap_mt_STREAM_SOCKET_TCP_${mech}
+                         PROPERTIES TIMEOUT 120)
+endforeach()
+endif()
 
 # One instance per service: the credential and verifier are common to all
 # three, but what rides on top of them is not, so a failure should name which.

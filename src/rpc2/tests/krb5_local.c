@@ -762,6 +762,26 @@ struct krb5_local_ctx {
 };
 
 static int
+krb5_local_context_time(
+    void     *arg,
+    void     *gss_ctx,
+    uint32_t *lifetime_s)
+{
+    struct krb5_local_ctx *lc = gss_ctx;
+    OM_uint32              maj, min, ttl = 0;
+
+    (void) arg;
+
+    maj = gss_context_time(&min, lc->ctx, &ttl);
+    if (GSS_ERROR(maj)) {
+        return -1;
+    }
+    *lifetime_s = ttl == GSS_C_INDEFINITE ?
+        EVPL_RPC2_GSS_INDEFINITE : (uint32_t) ttl;
+    return 0;
+} /* krb5_local_context_time */
+
+static int
 krb5_local_accept(
     void       *arg,
     void      **gss_ctx,
@@ -1324,11 +1344,12 @@ krb5_local_initiator_provider(void)
 } /* krb5_local_initiator_provider */
 
 static const struct evpl_rpc2_gss_provider krb5_local_vtable = {
-    .accept     = krb5_local_accept,
-    .get_mic    = krb5_local_p_get_mic,
-    .verify_mic = krb5_local_p_verify_mic,
-    .wrap       = krb5_local_p_wrap,
-    .unwrap     = krb5_local_p_unwrap,
+    .accept       = krb5_local_accept,
+    .get_mic      = krb5_local_p_get_mic,
+    .verify_mic   = krb5_local_p_verify_mic,
+    .wrap         = krb5_local_p_wrap,
+    .unwrap       = krb5_local_p_unwrap,
+    .context_time = krb5_local_context_time,
 #ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN
     .verify_mic_iov = krb5_local_p_verify_mic_iov,
 #endif /* ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN */
@@ -1339,12 +1360,13 @@ static const struct evpl_rpc2_gss_provider krb5_local_vtable = {
  * drive rpc2's gathering fallback on a host that does have the IOV
  * extension -- otherwise which path runs is a property of the build. */
 static const struct evpl_rpc2_gss_provider krb5_local_vtable_noiov = {
-    .accept     = krb5_local_accept,
-    .get_mic    = krb5_local_p_get_mic,
-    .verify_mic = krb5_local_p_verify_mic,
-    .wrap       = krb5_local_p_wrap,
-    .unwrap     = krb5_local_p_unwrap,
-    .destroy    = krb5_local_p_destroy,
+    .accept       = krb5_local_accept,
+    .get_mic      = krb5_local_p_get_mic,
+    .verify_mic   = krb5_local_p_verify_mic,
+    .wrap         = krb5_local_p_wrap,
+    .unwrap       = krb5_local_p_unwrap,
+    .context_time = krb5_local_context_time,
+    .destroy      = krb5_local_p_destroy,
 };
 
 const struct evpl_rpc2_gss_provider *

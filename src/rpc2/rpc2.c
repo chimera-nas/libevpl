@@ -7,6 +7,7 @@
 
 #include <complex.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "evpl/evpl_platform.h"
@@ -232,6 +233,11 @@ struct evpl_rpc2_thread {
      * next event or the deadline. */
     int                                  draining;
     struct evpl_deferral                 drain_wake;
+
+    /* Sweeps the process-global GSS context table for expired and idle
+     * contexts on this thread's loop, so a table nobody is INITing into still
+     * drains.  See evpl_rpc2_gss_timer. */
+    struct evpl_timer                    gss_sweep_timer;
     evpl_rpc2_notify_callback_t          notify_callback;
     void                                *private_data;
     struct evpl_rpc2_msg                *free_msg;
@@ -960,6 +966,17 @@ evpl_rpc2_gss_wrap_reply_privacy(
     struct evpl_iovec        *out_iov,
     int                      *out_length);
 
+/* Drops a krb5i or krb5p reply whose results could not be wrapped; defined
+ * with the context table.  context_gone is nonzero when the wrap failed
+ * because the context was no longer in the table. */
+static void
+evpl_rpc2_gss_drop_unwrapped_reply(
+    struct evpl              *evpl,
+    struct evpl_rpc2_request *request,
+    struct evpl_iovec        *msg_iov,
+    int                       msg_niov,
+    int                       context_gone);
+
 static int
 evpl_rpc2_send_reply(
     struct evpl                 *evpl,
@@ -1070,40 +1087,50 @@ evpl_rpc2_send_reply(
         /* Integrity service (krb5i): reframe the proc results as
          * rpc_gss_integ_data before the RPC header is prepended.  Non-RDMA
          * only: over RDMA a call asking for this service is refused before it
-         * is dispatched (evpl_rpc2_gss_handle_call).  On failure we
-         * fall through with the unwrapped body -- the client will reject the
-         * reply's missing integrity, which is the safe outcome. */
+         * is dispatched (evpl_rpc2_gss_handle_call).  On failure the reply is
+         * dropped, never sent unwrapped: the context can have been reaped
+         * while the call ran, and the client retries. */
         if (!rdma && error_stat == SUCCESS &&
             request->gss_service == EVPL_RPC2_GSS_SVC_INTEGRITY) {
             int wrapped_len;
 
-            if (evpl_rpc2_gss_wrap_reply_integrity(evpl, request, msg_iov,
-                                                   msg_niov, length, reserve,
-                                                   &gss_wrapped_iov,
-                                                   &wrapped_len) == 0) {
+            int wrap_rc = evpl_rpc2_gss_wrap_reply_integrity(
+                evpl, request, msg_iov, msg_niov, length, reserve,
+                &gss_wrapped_iov, &wrapped_len);
+
+            if (wrap_rc == 0) {
                 msg_iov  = &gss_wrapped_iov;
                 msg_niov = 1;
                 length   = wrapped_len;
+            } else {
+                evpl_rpc2_gss_drop_unwrapped_reply(evpl, request, msg_iov,
+                                                   msg_niov, wrap_rc == 1);
+                return 0;
             }
         }
 
         /* Privacy service (krb5p): seal the proc results as rpc_gss_priv_data,
-         * under the same non-RDMA / SUCCESS constraints as integrity.  The
-         * fallthrough on failure is deliberate and matches integrity: an
-         * unsealed reply is one the client rejects, which is the safe outcome
-         * -- but note it means a wrap failure is never itself reported, so the
-         * provider is the only place that can say why. */
+         * under the same non-RDMA / SUCCESS constraints as integrity.  On
+         * failure the reply is dropped: sending the results unsealed would put
+         * plaintext on the wire under a service that promises none.  A wrap
+         * failure is therefore not reported to the client; the provider is
+         * the only place that can say why. */
         if (!rdma && error_stat == SUCCESS &&
             request->gss_service == EVPL_RPC2_GSS_SVC_PRIVACY) {
             int wrapped_len;
 
-            if (evpl_rpc2_gss_wrap_reply_privacy(evpl, request, msg_iov,
-                                                 msg_niov, length, reserve,
-                                                 &gss_wrapped_iov,
-                                                 &wrapped_len) == 0) {
+            int wrap_rc = evpl_rpc2_gss_wrap_reply_privacy(
+                evpl, request, msg_iov, msg_niov, length, reserve,
+                &gss_wrapped_iov, &wrapped_len);
+
+            if (wrap_rc == 0) {
                 msg_iov  = &gss_wrapped_iov;
                 msg_niov = 1;
                 length   = wrapped_len;
+            } else {
+                evpl_rpc2_gss_drop_unwrapped_reply(evpl, request, msg_iov,
+                                                   msg_niov, wrap_rc == 1);
+                return 0;
             }
         }
     } else if (error_stat == RPC_MISMATCH) {
@@ -1457,24 +1484,33 @@ evpl_rpc2_send_reply_success(
  * reply header plus an RPCSEC_GSS verifier (a GSS MIC). */
 #define EVPL_RPC2_GSS_REPLY_RESERVE 1024
 
+/* Contexts examined by the sweep that runs ahead of each INIT. */
+#define EVPL_RPC2_GSS_INIT_SWEEP    16
+
 struct evpl_rpc2_gss_context {
-    uint32_t               handle;      /* server-minted; uthash key */
-    void                  *gss_ctx;     /* provider context cookie */
-    int                    established;
-    uint32_t               service;     /* last service seen (informational) */
+    uint32_t                      handle; /* server-minted; uthash key */
+    void                         *gss_ctx; /* provider context cookie */
+    int                           established;
+    uint32_t                      service; /* last service seen (informational) */
     /* Sliding replay window: seq_high is the largest accepted seq_num;
      * bit i of seq_mask marks (seq_high - i) as already seen. */
-    uint32_t               seq_high;
-    uint64_t               seq_mask;
-    char                   principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
-    /* The connection that established this context.  RPCSEC_GSS handles are
-     * server-global (a context established on one connection may be presented
-     * on another -- NFSv4.1 session trunking / BIND_CONN_TO_SESSION), so the
-     * table below is process-wide rather than per-connection.  We still reap a
-     * context when its creating connection drops (unless explicitly destroyed
-     * sooner), which covers the common single-connection case without leaking. */
-    struct evpl_rpc2_conn *creator_conn;
-    struct UT_hash_handle  hh;
+    uint32_t                      seq_high;
+    uint64_t                      seq_mask;
+    char                          principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
+    uint64_t                      expiry_ns; /* monotonic; 0 = no expiry */
+    uint64_t                      last_used_ns; /* monotonic */
+    /* Eviction at the cap takes the head of lru (least recently used).  The
+     * sweep walks age (insertion order) from a rolling cursor and applies both
+     * the expiry test and the idle test, so it also visits contexts that were
+     * used recently. */
+    struct evpl_rpc2_gss_context *lru_prev, *lru_next;
+    struct evpl_rpc2_gss_context *age_prev, *age_next;
+    /* RPCSEC_GSS handles are server-global (a context established on one
+     * connection may be presented on another -- NFSv4.1 session trunking /
+     * BIND_CONN_TO_SESSION), so the table below is process-wide rather than
+     * per-connection.  Contexts outlive connections.  A context is reclaimed
+     * by DESTROY, by expiry, by the idle sweep, or by eviction at the cap. */
+    struct UT_hash_handle         hh;
 };
 
 /*
@@ -1487,6 +1523,134 @@ struct evpl_rpc2_gss_context {
 static struct evpl_rpc2_gss_context *evpl_rpc2_gss_table       = NULL;
 static evpl_mutex_t                  evpl_rpc2_gss_lock        = EVPL_MUTEX_INITIALIZER;
 static uint32_t                      evpl_rpc2_gss_next_handle = 0;
+static struct evpl_rpc2_gss_context *evpl_rpc2_gss_lru         = NULL;    /* head: least recently used */
+static struct evpl_rpc2_gss_context *evpl_rpc2_gss_age         = NULL;    /* insertion order */
+static struct evpl_rpc2_gss_context *evpl_rpc2_gss_age_cursor  = NULL;    /* next context the sweep examines */
+
+static struct evpl_rpc2_gss_limits   evpl_rpc2_gss_limits = {
+    .idle_s           = EVPL_RPC2_GSS_DEFAULT_IDLE_S,
+    .max_contexts     = EVPL_RPC2_GSS_DEFAULT_MAX,
+    .evict_min_idle_s = EVPL_RPC2_GSS_DEFAULT_EVICT_S,
+};
+static struct evpl_rpc2_gss_stats    evpl_rpc2_gss_stats_g;
+
+/* Added to the context clock by evpl_rpc2_gss_test_advance_clock(), so that
+ * a test can let a context's lifetime or idle timeout lapse without waiting. */
+static _Atomic uint64_t              evpl_rpc2_gss_clock_offset_ns;
+
+static uint64_t
+evpl_rpc2_gss_now_ns(void)
+{
+    struct timespec ts;
+
+    evpl_clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec +
+           atomic_load(&evpl_rpc2_gss_clock_offset_ns);
+} /* evpl_rpc2_gss_now_ns */
+
+SYMBOL_EXPORT void
+evpl_rpc2_gss_test_advance_clock(uint64_t ns)
+{
+    atomic_fetch_add(&evpl_rpc2_gss_clock_offset_ns, ns);
+} /* evpl_rpc2_gss_test_advance_clock */
+
+/*
+ * Log at most once per EVPL_RPC2_GSS_LOG_INTERVAL_NS for each call site slot,
+ * so a full table or a failing provider is visible at the default log level
+ * without a flood: every refused INIT or dropped reply would otherwise write a
+ * line.
+ */
+#define EVPL_RPC2_GSS_LOG_INTERVAL_NS 10000000000ull
+#define EVPL_RPC2_GSS_LOG_REFUSED     0
+#define EVPL_RPC2_GSS_LOG_DROPPED     1
+
+static _Atomic uint64_t evpl_rpc2_gss_log_last[2];
+
+static int
+evpl_rpc2_gss_log_allowed(int slot)
+{
+    uint64_t now  = evpl_rpc2_gss_now_ns();
+    uint64_t last = atomic_load(&evpl_rpc2_gss_log_last[slot]);
+
+    if (last && now - last < EVPL_RPC2_GSS_LOG_INTERVAL_NS) {
+        return 0;
+    }
+    return atomic_compare_exchange_strong(&evpl_rpc2_gss_log_last[slot],
+                                          &last, now);
+} /* evpl_rpc2_gss_log_allowed */
+
+/*
+ * A krb5i or krb5p reply whose results could not be wrapped is not sent.  The
+ * wrap looks the context up by handle, and the context can have been reaped
+ * (ticket expiry, idle, eviction at the cap) while the call ran; that is the
+ * expected case and is logged at debug level only.  Any other cause (an
+ * allocation failure, an oversize MIC, the provider failing) leaves the
+ * context alive, so the client's retransmit is wrapped and dropped again: the
+ * mount hangs, and that is logged as an error, rate limited.
+ *
+ * The results must not go out in the clear under a service that promises
+ * integrity or privacy; the client times out, retries and, if the context is
+ * gone, is answered CTXPROBLEM and starts a new context.  The replay-cache
+ * capture has already run.
+ */
+static void
+evpl_rpc2_gss_drop_unwrapped_reply(
+    struct evpl              *evpl,
+    struct evpl_rpc2_request *request,
+    struct evpl_iovec        *msg_iov,
+    int                       msg_niov,
+    int                       context_gone)
+{
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+    evpl_rpc2_gss_stats_g.replies_dropped++;
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+
+    if (context_gone) {
+        evpl_rpc2_debug("rpc2 dropped the reply to xid %u: its GSS context "
+                        "(handle %u) is gone", request->xid,
+                        request->gss_handle);
+    } else if (evpl_rpc2_gss_log_allowed(EVPL_RPC2_GSS_LOG_DROPPED)) {
+        evpl_rpc2_error("rpc2 dropped the reply to xid %u: the GSS wrap "
+                        "failed for a live context (handle %u, service %u); "
+                        "the client's retries will fail the same way "
+                        "(logged at most every 10 s)",
+                        request->xid, request->gss_handle,
+                        request->gss_service);
+    }
+    evpl_iovecs_release_internal(evpl, msg_iov, msg_niov);
+    evpl_rpc2_request_free(request->thread, request);
+} /* evpl_rpc2_gss_drop_unwrapped_reply */
+
+SYMBOL_EXPORT void
+evpl_rpc2_gss_set_limits(const struct evpl_rpc2_gss_limits *limits)
+{
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+    /* NULL, or a zero field, selects the default. */
+    evpl_rpc2_gss_limits.idle_s =
+        limits && limits->idle_s ? limits->idle_s : EVPL_RPC2_GSS_DEFAULT_IDLE_S;
+    evpl_rpc2_gss_limits.max_contexts =
+        limits && limits->max_contexts ? limits->max_contexts : EVPL_RPC2_GSS_DEFAULT_MAX;
+    evpl_rpc2_gss_limits.evict_min_idle_s =
+        limits && limits->evict_min_idle_s ? limits->evict_min_idle_s : EVPL_RPC2_GSS_DEFAULT_EVICT_S;
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+} /* evpl_rpc2_gss_set_limits */
+
+SYMBOL_EXPORT void
+evpl_rpc2_gss_get_limits(struct evpl_rpc2_gss_limits *limits)
+{
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+    *limits = evpl_rpc2_gss_limits;
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+} /* evpl_rpc2_gss_get_limits */
+
+SYMBOL_EXPORT void
+evpl_rpc2_gss_get_stats(struct evpl_rpc2_gss_stats *stats)
+{
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+    *stats      = evpl_rpc2_gss_stats_g;
+    stats->live = HASH_CNT(hh, evpl_rpc2_gss_table);
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+} /* evpl_rpc2_gss_get_stats */
 
 /*
  * Ceiling on a peer-minted context handle we will hold as a client.  The
@@ -1704,8 +1868,7 @@ evpl_rpc2_gss_decode_cred(
 
 /* --- process-global context table --- */
 /* The following helpers operate on the global table and assume the caller
- * holds evpl_rpc2_gss_lock (except evpl_rpc2_gss_conn_cleanup, which locks
- * itself). */
+ * holds evpl_rpc2_gss_lock. */
 
 static struct evpl_rpc2_gss_context *
 evpl_rpc2_gss_ctx_lookup(uint32_t handle)
@@ -1717,7 +1880,7 @@ evpl_rpc2_gss_ctx_lookup(uint32_t handle)
 } /* evpl_rpc2_gss_ctx_lookup */
 
 static struct evpl_rpc2_gss_context *
-evpl_rpc2_gss_ctx_create(struct evpl_rpc2_conn *conn)
+evpl_rpc2_gss_ctx_create(void)
 {
     struct evpl_rpc2_gss_context *ctx = evpl_zalloc(sizeof(*ctx));
 
@@ -1726,8 +1889,10 @@ evpl_rpc2_gss_ctx_create(struct evpl_rpc2_conn *conn)
         ctx->handle = ++evpl_rpc2_gss_next_handle;
     } while (ctx->handle == 0 || evpl_rpc2_gss_ctx_lookup(ctx->handle));
 
-    ctx->creator_conn = conn;
+    ctx->last_used_ns = evpl_rpc2_gss_now_ns();
     HASH_ADD(hh, evpl_rpc2_gss_table, handle, sizeof(ctx->handle), ctx);
+    DL_APPEND2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+    DL_APPEND2(evpl_rpc2_gss_age, ctx, age_prev, age_next);
     return ctx;
 } /* evpl_rpc2_gss_ctx_create */
 
@@ -1736,6 +1901,11 @@ evpl_rpc2_gss_ctx_destroy(
     struct evpl_rpc2_thread      *thread,
     struct evpl_rpc2_gss_context *ctx)
 {
+    if (evpl_rpc2_gss_age_cursor == ctx) {
+        evpl_rpc2_gss_age_cursor = ctx->age_next;
+    }
+    DL_DELETE2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+    DL_DELETE2(evpl_rpc2_gss_age, ctx, age_prev, age_next);
     HASH_DELETE(hh, evpl_rpc2_gss_table, ctx);
     if (ctx->gss_ctx && thread->gss_provider && thread->gss_provider->destroy) {
         thread->gss_provider->destroy(thread->gss_provider_arg, ctx->gss_ctx);
@@ -1743,17 +1913,192 @@ evpl_rpc2_gss_ctx_destroy(
     evpl_free(ctx);
 } /* evpl_rpc2_gss_ctx_destroy */
 
+/* Record a use: move the context to the most-recently-used end. */
+static void
+evpl_rpc2_gss_lru_touch(struct evpl_rpc2_gss_context *ctx)
+{
+    ctx->last_used_ns = evpl_rpc2_gss_now_ns();
+    DL_DELETE2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+    DL_APPEND2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
+} /* evpl_rpc2_gss_lru_touch */
+
+/*
+ * Examine up to `budget` contexts from the rolling cursor and reap the expired
+ * and idle ones.  Caller holds evpl_rpc2_gss_lock.  Returns the number reaped.
+ * A context still being established (not yet complete) has no expiry but is
+ * subject to the idle test, so an abandoned half-built context is reclaimed.
+ * CONTINUE_INIT does not refresh the last-used time, so a handshake whose legs
+ * together outlast the idle timeout can be reaped part way through.
+ */
+static int
+evpl_rpc2_gss_sweep(
+    struct evpl_rpc2_thread *thread,
+    int                      budget)
+{
+    uint64_t now      = evpl_rpc2_gss_now_ns();
+    uint32_t idle_s   = evpl_rpc2_gss_limits.idle_s;
+    uint64_t idle     = (uint64_t) idle_s * 1000000000ull;
+    uint32_t live     = HASH_CNT(hh, evpl_rpc2_gss_table);
+    int      examined = 0;
+
+    /* Never more than one pass over the table: with a small table the cursor
+     * would otherwise wrap and look at the same contexts again. */
+    if ((uint32_t) budget > live) {
+        budget = (int) live;
+    }
+
+    for (int i = 0; i < budget && evpl_rpc2_gss_age; i++) {
+        struct evpl_rpc2_gss_context *ctx = evpl_rpc2_gss_age_cursor ?
+            evpl_rpc2_gss_age_cursor : evpl_rpc2_gss_age;
+
+        /* A NULL cursor means "start at the head" on the next pass. */
+        evpl_rpc2_gss_age_cursor = ctx->age_next;
+        examined++;
+
+        if (ctx->expiry_ns && now >= ctx->expiry_ns) {
+            evpl_rpc2_gss_stats_g.reaped_expired++;
+            evpl_rpc2_debug("rpcsec_gss: reaped expired context %u", ctx->handle);
+        } else if (idle_s != EVPL_RPC2_GSS_INDEFINITE &&
+                   now - ctx->last_used_ns >= idle) {
+            evpl_rpc2_gss_stats_g.reaped_idle++;
+            evpl_rpc2_debug("rpcsec_gss: reaped idle context %u", ctx->handle);
+        } else {
+            continue;
+        }
+        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+    }
+    return examined;
+} /* evpl_rpc2_gss_sweep */
+
+/*
+ * The periodic sweep.  The period is EVPL_RPC2_GSS_SWEEP_PERIOD_US unless the
+ * environment variable EVPL_RPC2_GSS_SWEEP_PERIOD_MS names another, read once
+ * when the thread is created; that variable exists for the tests, which cannot
+ * wait a minute, and is not part of the supported interface.
+ *
+ * Each firing examines at most EVPL_RPC2_GSS_SWEEP_TOTAL contexts, in chunks of
+ * EVPL_RPC2_GSS_SWEEP_CHUNK, taking the global lock afresh for every chunk so
+ * that the calls of every other thread are never held up for more than a chunk.
+ * The cursor persists across firings, so a table larger than one firing's
+ * budget is covered over several.  A thread with no provider does nothing: the
+ * provider is registered after the thread is created.
+ */
+#define EVPL_RPC2_GSS_SWEEP_PERIOD_US 60000000ull
+#define EVPL_RPC2_GSS_SWEEP_CHUNK     64
+#define EVPL_RPC2_GSS_SWEEP_TOTAL     1024
+
+static void
+evpl_rpc2_gss_timer(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct evpl_rpc2_thread *thread = container_of(timer,
+                                                   struct evpl_rpc2_thread,
+                                                   gss_sweep_timer);
+
+    (void) evpl;
+
+    if (!thread->gss_provider) {
+        return;
+    }
+
+    for (int done = 0; done < EVPL_RPC2_GSS_SWEEP_TOTAL;
+         done += EVPL_RPC2_GSS_SWEEP_CHUNK) {
+        int examined;
+
+        evpl_mutex_lock(&evpl_rpc2_gss_lock);
+        examined = evpl_rpc2_gss_sweep(thread, EVPL_RPC2_GSS_SWEEP_CHUNK);
+        evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+
+        /* A short chunk means the table is smaller than the chunk: that was
+         * a full pass, and a further chunk would only repeat it. */
+        if (examined < EVPL_RPC2_GSS_SWEEP_CHUNK) {
+            break;
+        }
+    }
+} /* evpl_rpc2_gss_timer */
+
+/*
+ * Admission check for a new context, made before the token is parsed.  Caller
+ * holds evpl_rpc2_gss_lock.  Below the cap there is nothing to do.  At the cap
+ * the INIT may go on only if the least recently used context has been idle at
+ * least the eviction floor (an active context is never evicted); otherwise it
+ * is refused.  Nothing is evicted here: that waits until the provider has
+ * accepted a leg (evpl_rpc2_gss_evict_over_cap), which a bad token or a failed
+ * accept never reaches.  Known gap: a first leg that returns continue-needed
+ * counts as accepted, so a mechanism that does so without authenticating the
+ * peer can still evict an idle context.  Returns 0 to go on, -1 to refuse.
+ */
+static int
+evpl_rpc2_gss_admit(void)
+{
+    struct evpl_rpc2_gss_context *oldest;
+    uint64_t                      floor;
+
+    if (HASH_CNT(hh, evpl_rpc2_gss_table) < evpl_rpc2_gss_limits.max_contexts) {
+        return 0;
+    }
+
+    oldest = evpl_rpc2_gss_lru;        /* head: least recently used */
+    floor  = (uint64_t) evpl_rpc2_gss_limits.evict_min_idle_s * 1000000000ull;
+
+    if (oldest && evpl_rpc2_gss_now_ns() - oldest->last_used_ns >= floor) {
+        return 0;
+    }
+
+    evpl_rpc2_gss_stats_g.refused++;
+    if (evpl_rpc2_gss_log_allowed(EVPL_RPC2_GSS_LOG_REFUSED)) {
+        evpl_rpc2_error("rpcsec_gss: INIT refused, the context table is full "
+                        "(%u live, max %u) and none has been idle %u s "
+                        "(logged at most every 10 s)",
+                        (unsigned) HASH_CNT(hh, evpl_rpc2_gss_table),
+                        (unsigned) evpl_rpc2_gss_limits.max_contexts,
+                        (unsigned) evpl_rpc2_gss_limits.evict_min_idle_s);
+    }
+    return -1;
+} /* evpl_rpc2_gss_admit */
+
+/*
+ * Called once accept_sec_context has returned success for a new INIT, whether
+ * the leg completed or asked for another (continue-needed); a failed accept
+ * never gets here.  The new context is already in the table, so it may hold
+ * cap plus one; evict the
+ * least recently used context to bring it back.  The new context sits at the
+ * most-recently-used end, so it is never the one evicted.  Caller holds
+ * evpl_rpc2_gss_lock, so a table that is one over only because of this INIT
+ * is not seen by another thread.
+ */
+static void
+evpl_rpc2_gss_evict_over_cap(
+    struct evpl_rpc2_thread      *thread,
+    struct evpl_rpc2_gss_context *fresh)
+{
+    struct evpl_rpc2_gss_context *oldest = evpl_rpc2_gss_lru;
+
+    if (HASH_CNT(hh, evpl_rpc2_gss_table) <= evpl_rpc2_gss_limits.max_contexts) {
+        return;
+    }
+    /* The table is over the cap, so it holds at least two contexts and the
+     * head of lru is not `fresh`, which was just appended at the other end. */
+    if (oldest && oldest != fresh) {
+        evpl_rpc2_gss_stats_g.evicted++;
+        evpl_rpc2_debug("rpcsec_gss: evicted context %u at the cap",
+                        oldest->handle);
+        evpl_rpc2_gss_ctx_destroy(thread, oldest);
+    }
+} /* evpl_rpc2_gss_evict_over_cap */
+
 /*
  * Connection teardown does NOT reap GSS contexts.  RPCSEC_GSS context handles
  * are server-global and routinely outlive the connection they were
  * established on: the Linux client establishes contexts via rpc.gssd on a
  * short-lived dedicated connection, then presents the handle on the separate
  * (long-lived) NFS connection.  Reaping on the establishing connection's
- * disconnect would make every such handle unusable.  Contexts are instead
- * reclaimed on an explicit RPCSEC_GSS_DESTROY (which clients send on unmount).
+ * disconnect would make every such handle unusable.
  *
- * TODO: add a lifetime/idle-based GC to bound the footprint of contexts whose
- * client departs without sending DESTROY (e.g. a crashed client).
+ * Contexts outlive connections.  A context is reclaimed by DESTROY (which
+ * clients send on unmount), by expiry, by the idle sweep, or by eviction at
+ * the cap.
  */
 static void
 evpl_rpc2_gss_conn_cleanup(
@@ -2114,7 +2459,9 @@ evpl_rpc2_gss_unwrap_privacy(
  *   rpc_gss_integ_data { databody = seq_num || results; checksum = MIC; }
  * into a fresh buffer that keeps `reserve` bytes of RPC-header headroom at the
  * front (matching the unwrapped reply convention).  The original reply iovecs
- * are released.  Returns 0 and fills out_iov/out_length, or -1 on failure.
+ * are released.  Returns 0 and fills out_iov/out_length; 1 when the context
+ * is no longer in the table (reaped while the call ran); -1 on any other
+ * failure.
  */
 static int
 evpl_rpc2_gss_wrap_reply_integrity(
@@ -2136,7 +2483,7 @@ evpl_rpc2_gss_wrap_reply_integrity(
     uint8_t                      *p, *databody, *cksum_pos, *pp;
     void                         *mic     = NULL;
     size_t                        mic_len = 0;
-    int                           niov;
+    int                           niov, gone = 0;
 
     /* reserve headroom + db_len prefix + padded databody + checksum opaque
      * (4 + padded MIC; krb5 MICs are well under 512). */
@@ -2174,8 +2521,15 @@ evpl_rpc2_gss_wrap_reply_integrity(
     if (ctx) {
         thread->gss_provider->get_mic(thread->gss_provider_arg, ctx->gss_ctx,
                                       databody, db_len, &mic, &mic_len);
+    } else {
+        gone = 1;
     }
     evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+
+    if (gone) {
+        evpl_iovec_release(evpl, out_iov);
+        return 1;
+    }
 
     if (!mic || mic_len > 512) {
         if (mic) {
@@ -2210,7 +2564,9 @@ evpl_rpc2_gss_wrap_reply_integrity(
  *   rpc_gss_priv_data { opaque databody_priv<>; }
  * where databody_priv is the sealed token of seq_num || results, into a fresh
  * buffer keeping `reserve` bytes of RPC-header headroom.  The original reply
- * iovecs are released.  Returns 0 and fills out_iov/out_length, or -1.
+ * iovecs are released.  Returns 0 and fills out_iov/out_length; 1 when the
+ * context is no longer in the table (reaped while the call ran); -1 on any
+ * other failure.
  *
  * The plaintext is staged contiguously first because gss_wrap takes one block,
  * exactly as the integrity path stages it for get_mic; the seal then adds its
@@ -2237,7 +2593,7 @@ evpl_rpc2_gss_wrap_reply_privacy(
     size_t                        token_len = 0;
     uint32_t                      newbodylen, cap;
     uint8_t                      *tok;
-    int                           niov, rc = -1;
+    int                           niov, rc = -1, gone = 0;
 
     /* Stage seq || results contiguously for the seal. */
     if (evpl_iovec_alloc(evpl, pt_len, 8, 1, 0, &plain_iov) != 1) {
@@ -2277,10 +2633,17 @@ evpl_rpc2_gss_wrap_reply_privacy(
         rc = thread->gss_provider->wrap(thread->gss_provider_arg, ctx->gss_ctx,
                                         pt, pt_len, tok,
                                         cap - reserve - 4, &token_len);
+    } else {
+        gone = 1;
     }
     evpl_mutex_unlock(&evpl_rpc2_gss_lock);
 
     evpl_iovec_release(evpl, &plain_iov);
+
+    if (gone) {
+        evpl_iovec_release(evpl, out_iov);
+        return 1;
+    }
 
     if (rc || token_len == 0) {
         evpl_iovec_release(evpl, out_iov);
@@ -2386,15 +2749,15 @@ evpl_rpc2_gss_handle_init(
 {
     struct evpl_rpc2_thread      *thread = request->thread;
     struct evpl                  *evpl   = thread->evpl;
-    struct evpl_rpc2_conn        *conn   = request->conn;
     struct evpl_rpc2_gss_context *ctx;
     uint8_t                       lenbuf[4];
     const uint8_t                *lp = lenbuf;
     uint32_t                      token_len, gss_major;
-    void                         *in_token  = NULL;
-    void                         *out_token = NULL;
-    size_t                        out_len   = 0;
-    int                           complete  = 0;
+    void                         *in_token   = NULL;
+    void                         *out_token  = NULL;
+    size_t                        out_len    = 0;
+    int                           complete   = 0;
+    uint32_t                      lifetime_s = EVPL_RPC2_GSS_INDEFINITE;
     int                           rc;
 
     if (!thread->gss_provider) {
@@ -2406,7 +2769,13 @@ evpl_rpc2_gss_handle_init(
 
     /* INIT starts a new context; CONTINUE_INIT resumes an existing one. */
     if (cred->proc == RPCSEC_GSS_INIT) {
-        ctx = evpl_rpc2_gss_ctx_create(conn);
+        evpl_rpc2_gss_sweep(thread, EVPL_RPC2_GSS_INIT_SWEEP);
+        if (evpl_rpc2_gss_admit()) {
+            evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+            evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
+            return;
+        }
+        ctx = evpl_rpc2_gss_ctx_create();
     } else {
         uint32_t handle = 0;
 
@@ -2414,7 +2783,11 @@ evpl_rpc2_gss_handle_init(
             memcpy(&handle, cred->handle, sizeof(handle));
         }
         ctx = evpl_rpc2_gss_ctx_lookup(handle);
-        if (!ctx) {
+
+        /* The handle is the peer's to name.  Only a context still in its
+         * handshake can be continued, and so destroyed by a failed leg; an
+         * established one is left alone. */
+        if (!ctx || ctx->established) {
             evpl_mutex_unlock(&evpl_rpc2_gss_lock);
             evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
             return;
@@ -2458,9 +2831,22 @@ evpl_rpc2_gss_handle_init(
         return;
     }
 
+    if (cred->proc == RPCSEC_GSS_INIT) {
+        evpl_rpc2_gss_evict_over_cap(thread, ctx);
+    }
+
     if (complete) {
+        /* The provider is asked for the lifetime only once the context is
+         * complete; one that cannot say gets a context that never expires. */
+        if (thread->gss_provider->context_time &&
+            thread->gss_provider->context_time(thread->gss_provider_arg,
+                                               ctx->gss_ctx, &lifetime_s)) {
+            lifetime_s = EVPL_RPC2_GSS_INDEFINITE;
+        }
         ctx->established = 1;
-        gss_major        = EVPL_GSS_S_COMPLETE;
+        ctx->expiry_ns   = lifetime_s == EVPL_RPC2_GSS_INDEFINITE ? 0 :
+            evpl_rpc2_gss_now_ns() + (uint64_t) lifetime_s * 1000000000ull;
+        gss_major = EVPL_GSS_S_COMPLETE;
         evpl_rpc2_info("rpcsec_gss: context established for principal '%s'",
                        ctx->principal);
     } else {
@@ -2480,9 +2866,7 @@ evpl_rpc2_gss_handle_init(
     return;
 
  ctx_problem:
-    if (cred->proc == RPCSEC_GSS_INIT) {
-        evpl_rpc2_gss_ctx_destroy(thread, ctx);
-    }
+    evpl_rpc2_gss_ctx_destroy(thread, ctx);   /* INIT and CONTINUE_INIT alike */
     evpl_mutex_unlock(&evpl_rpc2_gss_lock);
     evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
 } /* evpl_rpc2_gss_handle_init */
@@ -2606,6 +2990,15 @@ evpl_rpc2_gss_handle_call(
         return 0;
     }
 
+    /* An expired context is reaped on contact; the peer re-establishes. */
+    if (ctx->expiry_ns && evpl_rpc2_gss_now_ns() >= ctx->expiry_ns) {
+        evpl_rpc2_gss_stats_g.reaped_expired++;
+        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+        evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+        evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
+        return 0;
+    }
+
     /* Verify the call verifier: a GSS MIC over the RPC header from the xid
      * through the credential (everything signed by the client before verf). */
     signed_len = 24 + 8 + evpl_rpc2_gss_pad4(cred_blob_len);
@@ -2634,6 +3027,10 @@ evpl_rpc2_gss_handle_call(
         evpl_rpc2_request_free(thread, request);
         return 0;
     }
+
+    /* Last-used moves only for a request whose header verified and that is
+     * not a replay: a replayed packet must not keep a context alive. */
+    evpl_rpc2_gss_lru_touch(ctx);
 
     /* Pre-compute the reply verifier: a GSS MIC over the request seq_num.
      * Computed here, ahead of any work on the body, because a DESTROY has no
@@ -4464,7 +4861,7 @@ evpl_rpc2_event(
             }
             /* Release any iovecs stashed mid-reassembly. */
             evpl_rpc2_reasm_reset(evpl, rpc2_conn);
-            /* Tear down any RPCSEC_GSS contexts established on this conn. */
+            /* RPCSEC_GSS contexts outlive the connection; this is a no-op. */
             evpl_rpc2_gss_conn_cleanup(rpc2_conn->thread, rpc2_conn);
             /* Calls still executing hold the connection, which is then
              * CLOSING; the last of them to end frees it
@@ -4602,6 +4999,27 @@ evpl_rpc2_thread_init(
         memcpy(thread->programs, programs, nprograms * sizeof(*programs));
     } else {
         thread->programs = NULL;
+    }
+
+    {
+        uint64_t    period_us = EVPL_RPC2_GSS_SWEEP_PERIOD_US;
+        const char *env       = getenv("EVPL_RPC2_GSS_SWEEP_PERIOD_MS");
+
+        if (env) {
+            char *end = NULL;
+            long  ms  = strtol(env, &end, 10);
+
+            if (end != env && *end == '\0' && ms > 0 && ms <= 3600000) {
+                period_us = (uint64_t) ms * 1000ull;
+            } else {
+                evpl_rpc2_error("ignoring EVPL_RPC2_GSS_SWEEP_PERIOD_MS=%s: "
+                                "not a number of milliseconds from 1 to "
+                                "3600000", env);
+            }
+        }
+
+        evpl_add_timer(evpl, &thread->gss_sweep_timer, evpl_rpc2_gss_timer,
+                       period_us);
     }
 
     return thread;
@@ -4774,6 +5192,9 @@ evpl_rpc2_thread_destroy(
                        "rpc2 thread %d destroyed with a server still "
                        "attached; call evpl_rpc2_server_detach for every "
                        "server first", thread->id);
+
+    /* Nothing sweeps on behalf of a thread that is going away. */
+    evpl_remove_timer(thread->evpl, &thread->gss_sweep_timer);
 
     DL_FOREACH(thread->conns, rpc2_conn)
     {

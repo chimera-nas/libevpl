@@ -32,9 +32,9 @@ struct evpl_rpc2_thread;
 struct evpl_iovec;
 
 /* RPCSEC_GSS services (rpc_gss_service_t, RFC 2203 sec 5). */
-#define EVPL_RPC2_GSS_SVC_NONE      1   /* krb5  -- authentication only      */
-#define EVPL_RPC2_GSS_SVC_INTEGRITY 2   /* krb5i -- per-message MIC          */
-#define EVPL_RPC2_GSS_SVC_PRIVACY   3   /* krb5p -- per-message wrap/encrypt */
+#define EVPL_RPC2_GSS_SVC_NONE        1 /* krb5  -- authentication only      */
+#define EVPL_RPC2_GSS_SVC_INTEGRITY   2 /* krb5i -- per-message MIC          */
+#define EVPL_RPC2_GSS_SVC_PRIVACY     3 /* krb5p -- per-message wrap/encrypt */
 
 /*
  * Upper bound on what sealing adds to a message: the mechanism's token header,
@@ -43,10 +43,18 @@ struct evpl_iovec;
  * it is only used to size a buffer, and a provider whose framing does not fit
  * fails cleanly rather than truncating.
  */
-#define EVPL_RPC2_GSS_SEAL_MAX      512
+#define EVPL_RPC2_GSS_SEAL_MAX        512
+
+/* Context lifetime reported by a provider whose contexts never expire. */
+#define EVPL_RPC2_GSS_INDEFINITE      0xFFFFFFFFu
+
+/* Defaults for the limits below. */
+#define EVPL_RPC2_GSS_DEFAULT_IDLE_S  3600u
+#define EVPL_RPC2_GSS_DEFAULT_MAX     65536u
+#define EVPL_RPC2_GSS_DEFAULT_EVICT_S 60u
 
 /* Maximum length of a textual principal name we surface to the host. */
-#define EVPL_RPC2_GSS_PRINCIPAL_MAX 256
+#define EVPL_RPC2_GSS_PRINCIPAL_MAX   256
 
 struct evpl_rpc2_gss_provider {
     /*
@@ -165,13 +173,32 @@ struct evpl_rpc2_gss_provider {
      *
      * Returns 0 when the MIC verifies, non-zero otherwise.
      */
-    int  (*verify_mic_iov)(
+    int (*verify_mic_iov)(
         void                    *provider_arg,
         void                    *gss_ctx,
         const struct evpl_iovec *iov,
         int                      niov,
         const void              *mic,
         size_t                   mic_len);
+
+    /* Optional: the remaining lifetime of an established context.
+     *
+     * Called once, when accept() reports completion, so that rpc2 can reap
+     * the context when it expires.  Set *lifetime_s to the seconds the
+     * context remains valid (gss_context_time, or the time_rec that
+     * gss_accept_sec_context returned) or to EVPL_RPC2_GSS_INDEFINITE.
+     * *lifetime_s is preset to EVPL_RPC2_GSS_INDEFINITE and is read only when
+     * this returns 0.  A lifetime of 0 expires the context at once: the next
+     * call on it is reaped on contact.  A provider that leaves this NULL, or
+     * whose call fails, gets contexts that never expire; the idle timeout
+     * and the table cap still apply.
+     *
+     * Returns 0 on success, non-zero on failure.
+     */
+    int  (*context_time)(
+        void     *provider_arg,
+        void     *gss_ctx,
+        uint32_t *lifetime_s);
 
     /* Destroy a context (gss_delete_sec_context). */
     void (*destroy)(
@@ -248,9 +275,70 @@ evpl_rpc2_gss_client_destroy(
  * flavor-6 calls are then rejected with AUTH_REJECTEDCRED.
  *
  * The provider vtable and provider_arg must outlive the thread.
+ *
+ * Contexts are shared by every rpc2 thread and outlive the thread that made
+ * them.  A sweep, an eviction or a reap on contact destroys a context through
+ * the provider of whichever thread is running, so every rpc2 thread must
+ * register the same provider, or an equivalent one with interchangeable
+ * provider_arg.
  */
 EVPL_RPC2_API void
 evpl_rpc2_set_gss_provider(
     struct evpl_rpc2_thread             *thread,
     const struct evpl_rpc2_gss_provider *provider,
     void                                *provider_arg);
+
+/*
+ * Bounds on the server-side context table.  The table is process-global, so
+ * these apply to every rpc2 thread.  A zero field selects its default, and
+ * evpl_rpc2_gss_set_limits(NULL) restores all three defaults; to turn idle
+ * reaping or the cap off, set the field to EVPL_RPC2_GSS_INDEFINITE.
+ *
+ * The cap bounds growth; it does not shrink an existing table.  Lowering it
+ * below the live count takes effect as contexts leave.
+ *
+ * Reaping is lazy.  idle_s is a lower bound: a context unused at least that
+ * long is reaped when a sweep reaches it, which can be much later.  Each INIT
+ * examines 16 contexts, and each rpc2 thread examines up to 1024 every 60 s,
+ * so at the default cap one thread needs about an hour to cover a full table.
+ * A call that arrives on a context past its expiry is reaped at once.
+ */
+struct evpl_rpc2_gss_limits {
+    uint32_t idle_s;            /* reap a context unused at least this long */
+    uint32_t max_contexts;      /* table cap */
+    uint32_t evict_min_idle_s;  /* at the cap, evict only a context idle this long */
+};
+
+/* Counters for the server-side context table (process-global). */
+struct evpl_rpc2_gss_stats {
+    uint64_t live;              /* contexts in the table now */
+    uint64_t reaped_expired;
+    uint64_t reaped_idle;
+    uint64_t evicted;
+    uint64_t refused;           /* INITs refused at the cap */
+    uint64_t replies_dropped;   /* krb5i/krb5p replies not sent: wrap failed */
+};
+
+EVPL_RPC2_API void
+evpl_rpc2_gss_set_limits(
+    const struct evpl_rpc2_gss_limits *limits);
+
+/* The limits in effect now, so one field can be changed without resetting
+ * the other two. */
+EVPL_RPC2_API void
+evpl_rpc2_gss_get_limits(
+    struct evpl_rpc2_gss_limits *limits);
+
+/*
+ * For tests only.  Moves the clock that expiry and idle times are measured
+ * against forward by `ns`, so a test can let a lifetime or an idle timeout
+ * lapse without sleeping.  The clock never moves back.  Not part of the
+ * supported interface; applications must not call it.
+ */
+EVPL_RPC2_API void
+evpl_rpc2_gss_test_advance_clock(
+    uint64_t ns);
+
+EVPL_RPC2_API void
+evpl_rpc2_gss_get_stats(
+    struct evpl_rpc2_gss_stats *stats);
