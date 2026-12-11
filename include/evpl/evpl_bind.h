@@ -110,6 +110,105 @@ evpl_connect(
     evpl_segment_callback_t segment_callback,
     void                   *private_data);
 
+/* Largest label, including its terminating NUL. */
+#define EVPL_LABEL_MAX 64
+
+/*
+ * evpl_listen() inside a named network namespace, with a label.
+ *
+ * netns_name names a namespace under /run/netns, as `ip netns` creates it;
+ * NULL listens in the listener thread's own namespace.  A name that is
+ * empty, ".", ".." or contains '/' is refused with EINVAL, and one longer
+ * than NAME_MAX with ENAMETOOLONG.  Entering a namespace needs CAP_SYS_ADMIN;
+ * without it the call returns EPERM.  Only EVPL_STREAM_SOCKET_TCP takes a
+ * namespace; any other protocol with a netns_name gets ENOTSUP.
+ *
+ * label, NULL or at most EVPL_LABEL_MAX - 1 bytes (else EINVAL), and the
+ * listen id are copied onto every bind this listen accepts; see
+ * evpl_bind_get_label() and evpl_bind_get_listen_id().
+ *
+ * On success *listen_id is set to an id unique in the process and never 0,
+ * which evpl_unlisten() takes.  Such a listen always uses one listening
+ * socket on the listener thread, never a protocol's per-worker listen.
+ *
+ * Returns 0 or an errno value, and on error leaves *listen_id unchanged:
+ *   EINVAL        listen_id is NULL, the label is too long, the name is
+ *                 refused, or the endpoint does not suit the protocol
+ *   ENAMETOOLONG  the name is longer than NAME_MAX
+ *   ENOTSUP       the protocol cannot listen, or cannot in a namespace
+ *   EWOULDBLOCK   called on an SPDK thread (this call blocks)
+ *   ECANCELED     the listener is being destroyed
+ *   an errno from entering the namespace: ENOENT when it does not exist,
+ *                 EPERM without CAP_SYS_ADMIN, EINVAL when the path is not
+ *                 a network namespace
+ *   EADDRNOTAVAIL the endpoint does not resolve
+ *   the protocol's own failure: for EVPL_STREAM_SOCKET_TCP the errno of
+ *                 socket(), setsockopt(), bind(), fcntl() or listen(), for
+ *                 example EADDRINUSE, or EADDRNOTAVAIL when no interface in
+ *                 the namespace has the address.  For other protocols the
+ *                 value is best effort, EIO when unknown.
+ */
+EVPL_API int
+evpl_listen_ns(
+    struct evpl_listener *listener,
+    enum evpl_protocol_id protocol,
+    struct evpl_endpoint *endpoint,
+    const char           *netns_name,
+    const char           *label,
+    uint64_t             *listen_id);
+
+/*
+ * Close the listening socket of one evpl_listen_ns() call.  Connections it
+ * already accepted are left open.
+ *
+ * Blocks until the listener thread has closed the socket, so the address
+ * can be listened on again as soon as this returns.  Must not be called
+ * from the listener thread itself, which would wait for itself.
+ *
+ * Returns 0; ENOENT when the listener has no listen with that id (0 never
+ * is one); ECANCELED when the listener is being destroyed; EWOULDBLOCK when
+ * called on an SPDK thread.
+ */
+EVPL_API int
+evpl_unlisten(
+    struct evpl_listener *listener,
+    uint64_t              listen_id);
+
+/*
+ * evpl_connect() with the socket created inside a named network namespace
+ * (see evpl_listen_ns() for the name rules).  NULL netns_name is plain
+ * evpl_connect().
+ *
+ * The endpoints are resolved in the caller's own namespace, before the
+ * namespace is entered, so a host name is looked up there; only the socket
+ * and the start of the connect happen inside it.
+ *
+ * Only EVPL_STREAM_SOCKET_TCP connects in a namespace.  Returns NULL, with a
+ * log line, for any other protocol (checked before the namespace is
+ * entered), a refused name, an endpoint evpl_connect() would refuse, or a
+ * namespace that cannot be entered.
+ */
+EVPL_API struct evpl_bind *
+evpl_connect_ns(
+    struct evpl            *evpl,
+    enum evpl_protocol_id   protocol_id,
+    struct evpl_endpoint   *local_endpoint,
+    struct evpl_endpoint   *remote_endpoint,
+    const char             *netns_name,
+    evpl_notify_callback_t  notify_callback,
+    evpl_segment_callback_t segment_callback,
+    void                   *private_data);
+
+/* The label of the evpl_listen_ns() call that accepted bind; "" when none. */
+EVPL_API const char *
+evpl_bind_get_label(
+    const struct evpl_bind *bind);
+
+/* The listen id of the evpl_listen_ns() call that accepted bind, or 0. */
+EVPL_API uint64_t
+evpl_bind_get_listen_id(
+    const struct evpl_bind *bind);
+
 EVPL_API struct evpl_bind *
 evpl_bind(
     struct evpl           *evpl,
