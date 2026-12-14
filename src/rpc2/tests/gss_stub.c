@@ -399,6 +399,23 @@ gss_stub_accept(
     return 0;
 } /* gss_stub_accept */
 
+/* Successful get_mic and wrap calls, so a test can tell whether the server
+ * signed or sealed a reply it was never going to send. */
+static _Atomic uint64_t gss_stub_mics;
+static _Atomic uint64_t gss_stub_wraps;
+
+uint64_t
+gss_stub_mic_count(void)
+{
+    return atomic_load(&gss_stub_mics);
+} /* gss_stub_mic_count */
+
+uint64_t
+gss_stub_wrap_count(void)
+{
+    return atomic_load(&gss_stub_wraps);
+} /* gss_stub_wrap_count */
+
 static int
 gss_stub_get_mic_impl(
     void       *provider_arg,
@@ -424,6 +441,7 @@ gss_stub_get_mic_impl(
             memset(out, 0xa5, GSS_STUB_MIC_HUGE_LEN);
             *mic     = out;
             *mic_len = GSS_STUB_MIC_HUGE_LEN;
+            atomic_fetch_add(&gss_stub_mics, 1);
             return 0;
         }
     }
@@ -437,6 +455,7 @@ gss_stub_get_mic_impl(
     gss_stub_mic(msg, msg_len, out);
     *mic     = out;
     *mic_len = GSS_STUB_MIC_LEN;
+    atomic_fetch_add(&gss_stub_mics, 1);
     return 0;
 } /* gss_stub_get_mic */
 
@@ -491,6 +510,7 @@ gss_stub_wrap_impl(
     }
 
     *r_out_len = len;
+    atomic_fetch_add(&gss_stub_wraps, 1);
     return 0;
 } /* gss_stub_wrap */
 
