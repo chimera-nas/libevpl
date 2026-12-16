@@ -195,6 +195,7 @@ unit_test_rpc2(server_inspect hello_world.x server_inspect.c)
 if(NOT WIN32)
 unit_test_rpc2(server_gss_reap hello_world.x server_gss_reap.c gss_stub.c)
 unit_test_rpc2(server_gss_reap_mt hello_world.x server_gss_reap_mt.c gss_stub.c)
+unit_test_rpc2(server_gss_narrow hello_world.x server_gss_narrow.c gss_stub.c)
 endif()
 
 # The queue depth series is named by thread and shared by the contexts on it.
@@ -239,6 +240,7 @@ unit_test_rpc2_instance(server_inspect STREAM_SOCKET_TCP 8110)
 if(NOT WIN32)
 unit_test_rpc2_instance(server_gss_reap STREAM_SOCKET_TCP 8230)
 unit_test_rpc2_instance(server_gss_reap_mt STREAM_SOCKET_TCP 8231)
+unit_test_rpc2_instance(server_gss_narrow STREAM_SOCKET_TCP 8232)
 endif()
 # The reaping tests move the context clock forward instead of sleeping (see
 # evpl_rpc2_gss_test_advance_clock); only the timer sweeps and the threaded
@@ -250,6 +252,8 @@ foreach(mech ${EVPL_MECHANISMS})
     set_tests_properties(libevpl/rpc2/server_gss_reap_STREAM_SOCKET_TCP_${mech}
                          PROPERTIES TIMEOUT 120)
     set_tests_properties(libevpl/rpc2/server_gss_reap_mt_STREAM_SOCKET_TCP_${mech}
+                         PROPERTIES TIMEOUT 120)
+    set_tests_properties(libevpl/rpc2/server_gss_narrow_STREAM_SOCKET_TCP_${mech}
                          PROPERTIES TIMEOUT 120)
 endforeach()
 endif()

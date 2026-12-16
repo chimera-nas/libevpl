@@ -11,6 +11,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <time.h>
+
+#ifndef _WIN32
+#include <pthread.h>
+#include <unistd.h>
+#endif /* ifndef _WIN32 */
 
 #include "evpl/evpl.h"
 #include "evpl/evpl_rpc2_gss.h"
@@ -155,9 +161,182 @@ gss_stub_unseal(
 /* Per-context cookie.  Only its existence matters to libevpl, which treats it
  * as opaque; the stub keeps a marker so destroy() can assert it owns it. */
 struct gss_stub_ctx {
-    uint32_t magic;
-    int      legs;
+    uint32_t    magic;
+    int         legs;
+    /* Per-message calls inside the provider on this context right now. */
+    _Atomic int in_use;
 };
+
+/*
+ * Concurrency bookkeeping for the per-message calls (get_mic, verify_mic,
+ * wrap, unwrap).  rpc2 promises that one context is never used from two
+ * threads at once and that a context is not destroyed while a call is inside
+ * it; the counters below let a test hold a call open and watch both.
+ */
+static _Atomic uint64_t gss_stub_same_ctx_overlap;
+static _Atomic uint64_t gss_stub_destroyed_busy;
+static _Atomic int      gss_stub_gate_closed;
+static _Atomic int      gss_stub_gate_waiting;
+static void
+gss_stub_enter(void *gss_ctx)
+{
+    struct gss_stub_ctx *ctx = gss_ctx;
+
+    if (ctx && atomic_fetch_add(&ctx->in_use, 1) != 0) {
+        atomic_fetch_add(&gss_stub_same_ctx_overlap, 1);
+    }
+} /* gss_stub_enter */
+
+static void
+gss_stub_leave(void *gss_ctx)
+{
+    struct gss_stub_ctx *ctx = gss_ctx;
+
+    if (ctx) {
+        atomic_fetch_sub(&ctx->in_use, 1);
+    }
+} /* gss_stub_leave */
+
+#ifndef _WIN32
+static pthread_mutex_t  gss_stub_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t        gss_stub_gate_threads[32];
+static int              gss_stub_gate_nthreads;
+static _Atomic unsigned gss_stub_gate_ops;     /* which calls park */
+static _Atomic int      gss_stub_gate_nth;     /* from which one on */
+static _Atomic int      gss_stub_gate_seen;    /* matching calls so far */
+
+/* While the gate is closed, a call to one of the gated operations parks here,
+ * inside the provider, for at most ten seconds (so a broken test cannot hang
+ * the suite).  Only the nth and later matching calls since the gate was closed
+ * park, which lets a test hold a request at one particular step. */
+static void
+gss_stub_gate_wait(unsigned op)
+{
+    struct timespec t0, now;
+    pthread_t       self = pthread_self();
+    int             seen = 0;
+
+    if (!atomic_load(&gss_stub_gate_closed) ||
+        !(atomic_load(&gss_stub_gate_ops) & op)) {
+        return;
+    }
+    if (atomic_fetch_add(&gss_stub_gate_seen, 1) + 1 <
+        atomic_load(&gss_stub_gate_nth)) {
+        return;
+    }
+
+    /* Record the thread before counting the call as parked, so a reader that
+     * sees the count never sees fewer threads than calls. */
+    pthread_mutex_lock(&gss_stub_gate_lock);
+    for (int i = 0; i < gss_stub_gate_nthreads; i++) {
+        if (pthread_equal(gss_stub_gate_threads[i], self)) {
+            seen = 1;
+        }
+    }
+    if (!seen && gss_stub_gate_nthreads < 32) {
+        gss_stub_gate_threads[gss_stub_gate_nthreads++] = self;
+    }
+    pthread_mutex_unlock(&gss_stub_gate_lock);
+    atomic_fetch_add(&gss_stub_gate_waiting, 1);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (atomic_load(&gss_stub_gate_closed)) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - t0.tv_sec >= 10) {
+            break;
+        }
+        usleep(500);
+    }
+    atomic_fetch_sub(&gss_stub_gate_waiting, 1);
+}     /* gss_stub_gate_wait */
+
+void
+gss_stub_crypto_gate_at(
+    unsigned ops,
+    int      nth)
+{
+    if (ops) {
+        pthread_mutex_lock(&gss_stub_gate_lock);
+        gss_stub_gate_nthreads = 0;
+        pthread_mutex_unlock(&gss_stub_gate_lock);
+        atomic_store(&gss_stub_gate_seen, 0);
+        atomic_store(&gss_stub_gate_nth, nth);
+    }
+    atomic_store(&gss_stub_gate_ops, ops);
+    atomic_store(&gss_stub_gate_closed, ops != 0);
+} /* gss_stub_crypto_gate_at */
+
+void
+gss_stub_crypto_gate(int closed)
+{
+    gss_stub_crypto_gate_at(closed ? GSS_STUB_OP_VERIFY_MIC : 0, 1);
+} /* gss_stub_crypto_gate */
+
+int
+gss_stub_crypto_waiting(void)
+{
+    return atomic_load(&gss_stub_gate_waiting);
+} /* gss_stub_crypto_waiting */
+
+int
+gss_stub_crypto_waiting_threads(void)
+{
+    int n;
+
+    pthread_mutex_lock(&gss_stub_gate_lock);
+    n = gss_stub_gate_nthreads;
+    pthread_mutex_unlock(&gss_stub_gate_lock);
+    return n;
+} /* gss_stub_crypto_waiting_threads */
+
+#else  /* ifndef _WIN32 */
+/* The gate needs POSIX threads; its only user, server_gss_narrow, is not built
+ * on Windows.  These keep the shared stub linking there. */
+static void
+gss_stub_gate_wait(unsigned op)
+{
+    (void) op;
+} /* gss_stub_gate_wait */
+
+void
+gss_stub_crypto_gate_at(
+    unsigned ops,
+    int      nth)
+{
+    (void) ops;
+    (void) nth;
+} /* gss_stub_crypto_gate_at */
+
+void
+gss_stub_crypto_gate(int closed)
+{
+    atomic_store(&gss_stub_gate_closed, closed);
+} /* gss_stub_crypto_gate */
+
+int
+gss_stub_crypto_waiting(void)
+{
+    return atomic_load(&gss_stub_gate_waiting);
+} /* gss_stub_crypto_waiting */
+
+int
+gss_stub_crypto_waiting_threads(void)
+{
+    return 0;
+} /* gss_stub_crypto_waiting_threads */
+#endif /* ifndef _WIN32 */
+
+uint64_t
+gss_stub_same_context_overlaps(void)
+{
+    return atomic_load(&gss_stub_same_ctx_overlap);
+} /* gss_stub_same_context_overlaps */
+
+uint64_t
+gss_stub_destroyed_while_busy(void)
+{
+    return atomic_load(&gss_stub_destroyed_busy);
+} /* gss_stub_destroyed_while_busy */
 
 #define GSS_STUB_MAGIC 0x5f475353u
 
@@ -221,7 +400,7 @@ gss_stub_accept(
 } /* gss_stub_accept */
 
 static int
-gss_stub_get_mic(
+gss_stub_get_mic_impl(
     void       *provider_arg,
     void       *gss_ctx,
     const void *msg,
@@ -262,7 +441,7 @@ gss_stub_get_mic(
 } /* gss_stub_get_mic */
 
 static int
-gss_stub_verify_mic(
+gss_stub_verify_mic_impl(
     void       *provider_arg,
     void       *gss_ctx,
     const void *msg,
@@ -291,7 +470,7 @@ gss_stub_verify_mic(
  * ownership the vtable specifies: the caller frees what it is handed.
  */
 static int
-gss_stub_wrap(
+gss_stub_wrap_impl(
     void       *provider_arg,
     void       *gss_ctx,
     const void *in,
@@ -316,7 +495,7 @@ gss_stub_wrap(
 } /* gss_stub_wrap */
 
 static int
-gss_stub_unwrap(
+gss_stub_unwrap_impl(
     void       *provider_arg,
     void       *gss_ctx,
     const void *in,
@@ -346,6 +525,85 @@ gss_stub_unwrap(
 
     *r_out_len = plain_len;
     return 0;
+} /* gss_stub_unwrap */
+
+/* The vtable entries: the implementations above, wrapped in the bookkeeping
+ * that watches how rpc2 calls them. */
+static int
+gss_stub_get_mic(
+    void       *provider_arg,
+    void       *gss_ctx,
+    const void *msg,
+    size_t      msg_len,
+    void      **mic,
+    size_t     *mic_len)
+{
+    int rc;
+
+    gss_stub_enter(gss_ctx);
+    gss_stub_gate_wait(GSS_STUB_OP_GET_MIC);
+    rc = gss_stub_get_mic_impl(provider_arg, gss_ctx, msg, msg_len, mic, mic_len);
+    gss_stub_leave(gss_ctx);
+    return rc;
+} /* gss_stub_get_mic */
+
+static int
+gss_stub_verify_mic(
+    void       *provider_arg,
+    void       *gss_ctx,
+    const void *msg,
+    size_t      msg_len,
+    const void *mic,
+    size_t      mic_len)
+{
+    int rc;
+
+    gss_stub_enter(gss_ctx);
+    gss_stub_gate_wait(GSS_STUB_OP_VERIFY_MIC);
+    rc = gss_stub_verify_mic_impl(provider_arg, gss_ctx, msg, msg_len, mic,
+                                  mic_len);
+    gss_stub_leave(gss_ctx);
+    return rc;
+} /* gss_stub_verify_mic */
+
+static int
+gss_stub_wrap(
+    void       *provider_arg,
+    void       *gss_ctx,
+    const void *in,
+    size_t      in_len,
+    void       *out,
+    size_t      out_cap,
+    size_t     *r_out_len)
+{
+    int rc;
+
+    gss_stub_enter(gss_ctx);
+    gss_stub_gate_wait(GSS_STUB_OP_WRAP);
+    rc = gss_stub_wrap_impl(provider_arg, gss_ctx, in, in_len, out, out_cap,
+                            r_out_len);
+    gss_stub_leave(gss_ctx);
+    return rc;
+} /* gss_stub_wrap */
+
+static int
+gss_stub_unwrap(
+    void       *provider_arg,
+    void       *gss_ctx,
+    const void *in,
+    size_t      in_len,
+    void       *out,
+    size_t      out_cap,
+    size_t     *r_out_len)
+{
+    int rc;
+
+    gss_stub_enter(gss_ctx);
+    gss_stub_gate_wait(GSS_STUB_OP_UNWRAP);
+    rc = gss_stub_unwrap_impl(provider_arg, gss_ctx, in, in_len, out, out_cap,
+                              r_out_len);
+    gss_stub_leave(gss_ctx);
+    return rc;
 } /* gss_stub_unwrap */
 
 static _Atomic uint64_t gss_stub_destroys;
@@ -388,6 +646,10 @@ gss_stub_destroy(
     struct gss_stub_ctx *ctx = gss_ctx;
 
     atomic_fetch_add(&gss_stub_destroys, 1);
+
+    if (ctx && atomic_load(&ctx->in_use)) {
+        atomic_fetch_add(&gss_stub_destroyed_busy, 1);
+    }
 
     if (ctx && ctx->magic == GSS_STUB_MAGIC) {
         ctx->magic = 0;

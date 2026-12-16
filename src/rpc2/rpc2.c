@@ -1490,6 +1490,21 @@ evpl_rpc2_send_reply_success(
 struct evpl_rpc2_gss_context {
     uint32_t                      handle; /* server-minted; uthash key */
     void                         *gss_ctx; /* provider context cookie */
+    /* References: one for membership of the table, one for each request that
+     * is using the context.  The provider's context is destroyed, and this
+     * structure freed, when the last is dropped, so a context that is reaped
+     * while a call is in the middle of its crypto stays valid until that call
+     * is done with it.  Taken under evpl_rpc2_gss_lock; dropped anywhere. */
+    _Atomic uint32_t              refs;
+    /* Set, under evpl_rpc2_gss_lock, when the context leaves the table.  Such
+     * a context can no longer be found by handle. */
+    int                           unlinked;
+    /* Serializes the provider's per-message calls (get_mic, verify_mic, wrap,
+     * unwrap) on this context's gss_ctx, so one gss_ctx_id_t is never used
+     * from two threads at once whatever the provider promises.  Calls on
+     * different contexts run in parallel.  Never held while taking
+     * evpl_rpc2_gss_lock. */
+    evpl_mutex_t                  use_lock;
     int                           established;
     uint32_t                      service; /* last service seen (informational) */
     /* Sliding replay window: seq_high is the largest accepted seq_num;
@@ -1516,9 +1531,21 @@ struct evpl_rpc2_gss_context {
 /*
  * Process-global RPCSEC_GSS context registry.  Handles are unique server-wide
  * so a context can be looked up regardless of which connection (or rpc2
- * thread) a DATA request arrives on.  The mutex is held across both the table
- * operations and the provider crypto calls that touch a context, so a single
- * gss_ctx_id_t is never used concurrently from two threads.
+ * thread) a DATA request arrives on.
+ *
+ * evpl_rpc2_gss_lock protects the table, its lists, the counters, and each
+ * context's replay window and last-used time.  It is held only for those, and
+ * for the provider's accept() and context_time() calls, which run once when a
+ * context is established; it is NOT held across the per-message crypto
+ * (get_mic, verify_mic, wrap, unwrap), which used to make every krb5i and
+ * krb5p request on every thread queue behind one another.  A request takes a
+ * reference on its context under the lock, does its crypto under that
+ * context's own use_lock, and drops the reference.  Lock order: the table lock
+ * is never taken while a use_lock is held.
+ *
+ * The provider's destroy() runs without the table lock, on whichever thread
+ * drops the last reference: by then the context has left the table and no
+ * call is inside it.
  */
 static struct evpl_rpc2_gss_context *evpl_rpc2_gss_table       = NULL;
 static evpl_mutex_t                  evpl_rpc2_gss_lock        = EVPL_MUTEX_INITIALIZER;
@@ -1890,28 +1917,64 @@ evpl_rpc2_gss_ctx_create(void)
     } while (ctx->handle == 0 || evpl_rpc2_gss_ctx_lookup(ctx->handle));
 
     ctx->last_used_ns = evpl_rpc2_gss_now_ns();
+    atomic_store(&ctx->refs, 1);       /* the table's */
+    evpl_mutex_init(&ctx->use_lock, NULL);
     HASH_ADD(hh, evpl_rpc2_gss_table, handle, sizeof(ctx->handle), ctx);
     DL_APPEND2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
     DL_APPEND2(evpl_rpc2_gss_age, ctx, age_prev, age_next);
     return ctx;
 } /* evpl_rpc2_gss_ctx_create */
 
+/* Take a reference on a context found in the table.  Caller holds
+ * evpl_rpc2_gss_lock. */
 static void
-evpl_rpc2_gss_ctx_destroy(
+evpl_rpc2_gss_ctx_ref(struct evpl_rpc2_gss_context *ctx)
+{
+    atomic_fetch_add(&ctx->refs, 1);
+} /* evpl_rpc2_gss_ctx_ref */
+
+/* Drop a reference.  The last one destroys the provider's context and frees
+ * this one.  Needs no lock: a context with no references has left the table,
+ * so nothing can find it, and nobody is using it. */
+static void
+evpl_rpc2_gss_ctx_put(
     struct evpl_rpc2_thread      *thread,
     struct evpl_rpc2_gss_context *ctx)
 {
+    if (atomic_fetch_sub(&ctx->refs, 1) != 1) {
+        return;
+    }
+    if (ctx->gss_ctx && thread->gss_provider && thread->gss_provider->destroy) {
+        thread->gss_provider->destroy(thread->gss_provider_arg, ctx->gss_ctx);
+    }
+    evpl_mutex_destroy(&ctx->use_lock);
+    evpl_free(ctx);
+} /* evpl_rpc2_gss_ctx_put */
+
+/*
+ * Remove a context from the table and drop the table's reference.  The
+ * context can no longer be found by handle; if a request is still using it,
+ * it lives until that request is done.  Caller holds evpl_rpc2_gss_lock.
+ * Calling it again for a context already removed does nothing.
+ */
+static void
+evpl_rpc2_gss_ctx_unlink(
+    struct evpl_rpc2_thread      *thread,
+    struct evpl_rpc2_gss_context *ctx)
+{
+    if (ctx->unlinked) {
+        return;
+    }
+    ctx->unlinked = 1;
+
     if (evpl_rpc2_gss_age_cursor == ctx) {
         evpl_rpc2_gss_age_cursor = ctx->age_next;
     }
     DL_DELETE2(evpl_rpc2_gss_lru, ctx, lru_prev, lru_next);
     DL_DELETE2(evpl_rpc2_gss_age, ctx, age_prev, age_next);
     HASH_DELETE(hh, evpl_rpc2_gss_table, ctx);
-    if (ctx->gss_ctx && thread->gss_provider && thread->gss_provider->destroy) {
-        thread->gss_provider->destroy(thread->gss_provider_arg, ctx->gss_ctx);
-    }
-    evpl_free(ctx);
-} /* evpl_rpc2_gss_ctx_destroy */
+    evpl_rpc2_gss_ctx_put(thread, ctx);
+} /* evpl_rpc2_gss_ctx_unlink */
 
 /* Record a use: move the context to the most-recently-used end. */
 static void
@@ -1965,7 +2028,7 @@ evpl_rpc2_gss_sweep(
         } else {
             continue;
         }
-        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+        evpl_rpc2_gss_ctx_unlink(thread, ctx);
     }
     return examined;
 } /* evpl_rpc2_gss_sweep */
@@ -2084,7 +2147,7 @@ evpl_rpc2_gss_evict_over_cap(
         evpl_rpc2_gss_stats_g.evicted++;
         evpl_rpc2_debug("rpcsec_gss: evicted context %u at the cap",
                         oldest->handle);
-        evpl_rpc2_gss_ctx_destroy(thread, oldest);
+        evpl_rpc2_gss_ctx_unlink(thread, oldest);
     }
 } /* evpl_rpc2_gss_evict_over_cap */
 
@@ -2164,7 +2227,7 @@ evpl_rpc2_gss_seq_check(
  * evpl_rpc2_iovec_skip.  Only a provider that cannot verify a scattered MIC
  * falls back to gathering, and then from the bulk allocator.
  *
- * Must be called with evpl_rpc2_gss_lock held (it touches ctx->gss_ctx).
+ * Must be called with ctx->use_lock held (it touches ctx->gss_ctx).
  * Returns 0 on success, -1 on a framing/verification failure.
  */
 static int
@@ -2319,7 +2382,7 @@ evpl_rpc2_gss_unwrap_integrity(
  * bulk allocator, never the request arena, for the same reason the integrity
  * path gave up on the arena.
  *
- * Must be called with evpl_rpc2_gss_lock held (it touches ctx->gss_ctx).
+ * Must be called with ctx->use_lock held (it touches ctx->gss_ctx).
  * Returns 0 on success, -1 on a framing or unseal failure.
  */
 static int
@@ -2515,16 +2578,23 @@ evpl_rpc2_gss_wrap_reply_integrity(
         memset(databody + db_len, 0, db_pad - db_len);
     }
 
-    /* checksum = MIC over databody, under the global context lock */
+    /* checksum = MIC over databody, under the context's own lock */
     evpl_mutex_lock(&evpl_rpc2_gss_lock);
     ctx = evpl_rpc2_gss_ctx_lookup(request->gss_handle);
     if (ctx) {
-        thread->gss_provider->get_mic(thread->gss_provider_arg, ctx->gss_ctx,
-                                      databody, db_len, &mic, &mic_len);
+        evpl_rpc2_gss_ctx_ref(ctx);
     } else {
         gone = 1;
     }
     evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+
+    if (ctx) {
+        evpl_mutex_lock(&ctx->use_lock);
+        thread->gss_provider->get_mic(thread->gss_provider_arg, ctx->gss_ctx,
+                                      databody, db_len, &mic, &mic_len);
+        evpl_mutex_unlock(&ctx->use_lock);
+        evpl_rpc2_gss_ctx_put(thread, ctx);
+    }
 
     if (gone) {
         evpl_iovec_release(evpl, out_iov);
@@ -2630,13 +2700,20 @@ evpl_rpc2_gss_wrap_reply_privacy(
     evpl_mutex_lock(&evpl_rpc2_gss_lock);
     ctx = evpl_rpc2_gss_ctx_lookup(request->gss_handle);
     if (ctx) {
-        rc = thread->gss_provider->wrap(thread->gss_provider_arg, ctx->gss_ctx,
-                                        pt, pt_len, tok,
-                                        cap - reserve - 4, &token_len);
+        evpl_rpc2_gss_ctx_ref(ctx);
     } else {
         gone = 1;
     }
     evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+
+    if (ctx) {
+        evpl_mutex_lock(&ctx->use_lock);
+        rc = thread->gss_provider->wrap(thread->gss_provider_arg, ctx->gss_ctx,
+                                        pt, pt_len, tok,
+                                        cap - reserve - 4, &token_len);
+        evpl_mutex_unlock(&ctx->use_lock);
+        evpl_rpc2_gss_ctx_put(thread, ctx);
+    }
 
     evpl_iovec_release(evpl, &plain_iov);
 
@@ -2825,7 +2902,7 @@ evpl_rpc2_gss_handle_init(
         if (out_token) {
             free(out_token);
         }
-        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+        evpl_rpc2_gss_ctx_unlink(thread, ctx);
         evpl_mutex_unlock(&evpl_rpc2_gss_lock);
         evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
         return;
@@ -2853,8 +2930,10 @@ evpl_rpc2_gss_handle_init(
         gss_major = EVPL_GSS_S_CONTINUE_NEEDED;
     }
 
-    /* Builds the reply (and, on completion, the seq_window MIC verifier);
-     * touches ctx->gss_ctx so it stays under the lock. */
+    /* Builds the reply (and, on completion, the seq_window MIC verifier).  It
+     * calls get_mic on ctx->gss_ctx without ctx->use_lock, which is safe: the
+     * context is not yet established, and `established` is set in this same
+     * table-lock hold, so no other thread can have found it. */
     evpl_rpc2_gss_send_init_res(evpl, request, ctx, gss_major,
                                 out_token, (uint32_t) out_len, complete);
 
@@ -2866,7 +2945,7 @@ evpl_rpc2_gss_handle_init(
     return;
 
  ctx_problem:
-    evpl_rpc2_gss_ctx_destroy(thread, ctx);   /* INIT and CONTINUE_INIT alike */
+    evpl_rpc2_gss_ctx_unlink(thread, ctx);   /* INIT and CONTINUE_INIT alike */
     evpl_mutex_unlock(&evpl_rpc2_gss_lock);
     evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
 } /* evpl_rpc2_gss_handle_init */
@@ -2896,6 +2975,7 @@ evpl_rpc2_gss_handle_call(
     struct evpl_rpc2_gss_cred     cred;
     struct evpl_rpc2_gss_context *ctx;
     uint32_t                      handle, seq_be, signed_len;
+    int                           vrc, unwrap_failed;
     uint8_t                       signed_buf[512];
     void                         *mic     = NULL;
     size_t                        mic_len = 0;
@@ -2993,11 +3073,17 @@ evpl_rpc2_gss_handle_call(
     /* An expired context is reaped on contact; the peer re-establishes. */
     if (ctx->expiry_ns && evpl_rpc2_gss_now_ns() >= ctx->expiry_ns) {
         evpl_rpc2_gss_stats_g.reaped_expired++;
-        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+        evpl_rpc2_gss_ctx_unlink(thread, ctx);
         evpl_mutex_unlock(&evpl_rpc2_gss_lock);
         evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
         return 0;
     }
+
+    /* From here the crypto runs outside the table lock, so the context is held
+     * by a reference: a reap or DESTROY on another thread unlinks it but does
+     * not free it until this call has put its reference. */
+    evpl_rpc2_gss_ctx_ref(ctx);
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
 
     /* Verify the call verifier: a GSS MIC over the RPC header from the xid
      * through the credential (everything signed by the client before verf). */
@@ -3005,17 +3091,33 @@ evpl_rpc2_gss_handle_call(
     if (verf_flavor != RPCSEC_GSS || signed_len > sizeof(signed_buf) ||
         evpl_rpc2_iov_gather(request->msg->recv_iov, request->msg->recv_niov,
                              hdr_offset, signed_buf, signed_len)) {
-        evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+        evpl_rpc2_gss_ctx_put(thread, ctx);
         evpl_rpc2_send_reply_denied(evpl, request, AUTH_BADVERF);
         return 0;
     }
 
-    if (thread->gss_provider->verify_mic(thread->gss_provider_arg, ctx->gss_ctx,
-                                         signed_buf, signed_len,
-                                         verf_blob, verf_blob_len)) {
-        evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+    evpl_mutex_lock(&ctx->use_lock);
+    vrc = thread->gss_provider->verify_mic(thread->gss_provider_arg, ctx->gss_ctx,
+                                           signed_buf, signed_len,
+                                           verf_blob, verf_blob_len);
+    evpl_mutex_unlock(&ctx->use_lock);
+
+    if (vrc) {
+        evpl_rpc2_gss_ctx_put(thread, ctx);
         evpl_rpc2_debug("rpcsec_gss: HEADER verify_mic failed proc=%u service=%u",
                         cred.proc, cred.service);
+        evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
+        return 0;
+    }
+
+    /* The header verified, so the replay window may move.  The window and the
+     * last-used time belong to the table lock.  A context reaped while the
+     * header was being verified is answered as one that is gone. */
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+
+    if (ctx->unlinked) {
+        evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+        evpl_rpc2_gss_ctx_put(thread, ctx);
         evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
         return 0;
     }
@@ -3023,6 +3125,7 @@ evpl_rpc2_gss_handle_call(
     /* Replay/sequence-window enforcement; silently drop stale or replayed. */
     if (evpl_rpc2_gss_seq_check(ctx, cred.seq)) {
         evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+        evpl_rpc2_gss_ctx_put(thread, ctx);
         evpl_rpc2_debug("rpcsec_gss: dropping replayed/stale seq %u", cred.seq);
         evpl_rpc2_request_free(thread, request);
         return 0;
@@ -3031,11 +3134,24 @@ evpl_rpc2_gss_handle_call(
     /* Last-used moves only for a request whose header verified and that is
      * not a replay: a replayed packet must not keep a context alive. */
     evpl_rpc2_gss_lru_touch(ctx);
+    ctx->service = cred.service;
+
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
 
     /* Pre-compute the reply verifier: a GSS MIC over the request seq_num.
      * Computed here, ahead of any work on the body, because a DESTROY has no
-     * body but its reply still carries this verifier. */
-    seq_be = rpc2_hton32(cred.seq);
+     * body but its reply still carries this verifier.
+     *
+     * For integrity the arguments are unwrapped -> inner proc args (verifies
+     * the databody checksum + embedded seq); for privacy they are unsealed
+     * (verifies the sealed seq).  The reply is wrapped symmetrically in
+     * evpl_rpc2_send_reply, keyed on request->gss_service.  A DESTROY carries
+     * no arguments, so there is nothing to unwrap even under integrity.  One
+     * hold of the context's lock covers all of it. */
+    seq_be        = rpc2_hton32(cred.seq);
+    unwrap_failed = 0;
+
+    evpl_mutex_lock(&ctx->use_lock);
     if (thread->gss_provider->get_mic(thread->gss_provider_arg, ctx->gss_ctx,
                                       &seq_be, sizeof(seq_be),
                                       &mic, &mic_len) == 0) {
@@ -3044,65 +3160,77 @@ evpl_rpc2_gss_handle_call(
         request->reply_verf_flavor = RPCSEC_GSS;
     }
 
+    if (cred.proc != RPCSEC_GSS_DESTROY) {
+        if (cred.service == EVPL_RPC2_GSS_SVC_INTEGRITY) {
+            unwrap_failed = evpl_rpc2_gss_unwrap_integrity(request, ctx,
+                                                           cred.seq, req_iov_p,
+                                                           req_niov_p,
+                                                           request_length_p);
+        } else if (cred.service == EVPL_RPC2_GSS_SVC_PRIVACY) {
+            unwrap_failed = evpl_rpc2_gss_unwrap_privacy(request, ctx,
+                                                         cred.seq, req_iov_p,
+                                                         req_niov_p,
+                                                         request_length_p);
+        }
+    }
+    evpl_mutex_unlock(&ctx->use_lock);
+
     /* RFC 2203 sec 5.4: now that the caller has proved it holds the context,
-     * retire it and acknowledge with an empty successful reply.  A DESTROY
-     * carries no arguments, so there is nothing to unwrap even under
-     * integrity. */
+     * retire it and acknowledge with an empty successful reply. */
     if (cred.proc == RPCSEC_GSS_DESTROY) {
-        evpl_rpc2_gss_ctx_destroy(thread, ctx);
+        int gone;
+
+        /* The table lock was dropped since the window check, so a sweep, an
+         * eviction or another DESTROY may have retired the context already.
+         * Then this DESTROY did not retire it, and it must not be counted or
+         * acknowledged as if it had: the context is gone, as for any call
+         * that arrives after that. */
+        evpl_mutex_lock(&evpl_rpc2_gss_lock);
+        gone = ctx->unlinked;
+        evpl_rpc2_gss_ctx_unlink(thread, ctx);
         evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+        evpl_rpc2_gss_ctx_put(thread, ctx);
+        if (gone) {
+            evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
+            return 0;
+        }
         evpl_rpc2_send_reply_error(evpl, request, SUCCESS);
         return 0;
     }
 
-    /* For integrity, unwrap rpc_gss_integ_data -> inner proc args (verifies the
-     * databody checksum + embedded seq).  The reply is wrapped symmetrically in
-     * evpl_rpc2_send_reply, keyed on request->gss_service. */
-    if (cred.service == EVPL_RPC2_GSS_SVC_INTEGRITY) {
-        if (evpl_rpc2_gss_unwrap_integrity(request, ctx, cred.seq, req_iov_p,
-                                           req_niov_p, request_length_p)) {
-            evpl_mutex_unlock(&evpl_rpc2_gss_lock);
-            evpl_rpc2_debug("rpcsec_gss: integrity UNWRAP failed proc=%u seq=%u "
-                            "reqlen=%d", cred.proc, cred.seq, *request_length_p);
-            /* RFC 2203 sec 5.3.3.4.2 separates the two integrity failures.  A
-             * bad *header* verifier means the caller is not authenticated and
-             * is denied above; a bad checksum over the *call arguments* (or a
-             * databody seq_num that contradicts the header, sec 5.3.2.2) means
-             * the caller is known but its arguments are unusable, which is
-             * MSG_ACCEPTED with GARBAGE_ARGS.  Denying here instead would make
-             * a client tear down and re-establish a context that is fine. */
-            evpl_rpc2_send_reply_error(evpl, request, GARBAGE_ARGS);
-            return 0;
-        }
+    /* Only a call that got this far is marked authenticated: a reply to one
+     * whose arguments would not unwrap is not itself wrapped.  Copy the
+     * principal out (it is fixed once the context is established) so the
+     * request never dereferences the context after the reference is put;
+     * gss_handle + gss_seq let the reply path re-find the context for the
+     * integrity MIC. */
+    if (!unwrap_failed) {
+        snprintf(request->gss_principal, sizeof(request->gss_principal), "%s",
+                 ctx->principal);
+        request->gss_authenticated = 1;
+        request->gss_service       = cred.service;
+        request->gss_handle        = handle;
+        request->gss_seq           = cred.seq;
     }
 
-    /* For privacy, unseal rpc_gss_priv_data -> inner proc args (verifies the
-     * sealed seq).  GARBAGE_ARGS for the same reason as integrity: a token
-     * that will not unseal means the caller is authenticated -- it proved that
-     * with the header verifier above -- but its arguments are unusable. */
-    if (cred.service == EVPL_RPC2_GSS_SVC_PRIVACY) {
-        if (evpl_rpc2_gss_unwrap_privacy(request, ctx, cred.seq, req_iov_p,
-                                         req_niov_p, request_length_p)) {
-            evpl_mutex_unlock(&evpl_rpc2_gss_lock);
-            evpl_rpc2_debug("rpcsec_gss: privacy UNWRAP failed proc=%u seq=%u "
-                            "reqlen=%d", cred.proc, cred.seq, *request_length_p);
-            evpl_rpc2_send_reply_error(evpl, request, GARBAGE_ARGS);
-            return 0;
-        }
+    evpl_rpc2_gss_ctx_put(thread, ctx);
+
+    if (unwrap_failed) {
+        evpl_rpc2_debug("rpcsec_gss: %s failed proc=%u seq=%u reqlen=%d",
+                        cred.service == EVPL_RPC2_GSS_SVC_INTEGRITY ?
+                        "integrity UNWRAP" : "privacy UNWRAP",
+                        cred.proc, cred.seq, *request_length_p);
+        /* RFC 2203 sec 5.3.3.4.2 separates the two integrity failures.  A
+         * bad *header* verifier means the caller is not authenticated and
+         * is denied above; a bad checksum over the *call arguments* (or a
+         * databody seq_num that contradicts the header, sec 5.3.2.2) means
+         * the caller is known but its arguments are unusable, which is
+         * MSG_ACCEPTED with GARBAGE_ARGS.  Denying here instead would make
+         * a client tear down and re-establish a context that is fine.  The
+         * same holds for a privacy token that will not unseal. */
+        evpl_rpc2_send_reply_error(evpl, request, GARBAGE_ARGS);
+        return 0;
     }
-
-    /* Copy out the principal so the request never dereferences the context
-     * (which may be reaped concurrently once we drop the lock).  gss_handle +
-     * gss_seq let the reply path re-find the context for the integrity MIC. */
-    ctx->service = cred.service;
-    snprintf(request->gss_principal, sizeof(request->gss_principal), "%s",
-             ctx->principal);
-    request->gss_authenticated = 1;
-    request->gss_service       = cred.service;
-    request->gss_handle        = handle;
-    request->gss_seq           = cred.seq;
-
-    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
 
     return 1;
 } /* evpl_rpc2_gss_handle_call */
