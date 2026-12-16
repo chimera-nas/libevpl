@@ -14,6 +14,10 @@
  * sees exactly what a peer sees: the outcome of each call.  Tests never read
  * the context table; they look at the wire and at evpl_rpc2_gss_get_stats().
  *
+ * The same client also drives the tests of a request that outlives its
+ * connection or is discarded: what the server does with the GSS state of a
+ * reply it can no longer send.
+ *
  * Waits are condition waits on the monotonic clock, pumping the event loop,
  * not iteration counts.
  */
@@ -54,6 +58,7 @@
 #define RPCSEC_GSS_DESTROY   3
 #define GSS_SVC_NONE         1
 #define GSS_SVC_INTEGRITY    2
+#define GSS_SVC_PRIVACY      3
 
 #define MIC_MAX              64
 #define REPLY_TIMEOUT_MS     5000
@@ -78,6 +83,8 @@ static test_socket_t              g_fd  = TEST_INVALID_SOCKET;
 static uint32_t                   g_xid = 0x52454150;
 static struct HELLO_V1           *g_prog;
 static struct evpl_rpc2_encoding *g_held;       /* the GREET the server holds */
+static int                        g_ended;      /* requests whose end hook ran */
+static int                        g_srv_gone;   /* server connections closed */
 
 #define GREET_HOLD_ID 9
 
@@ -480,6 +487,51 @@ build_integ_greet(
     put32(msg, GSS_STUB_MIC_LEN);
     put_bytes(msg, mic, GSS_STUB_MIC_LEN);
 } /* build_integ_greet */
+
+/* A krb5p GREET call carrying `id`, as rpc_gss_priv_data: the databody
+ * (seq || Hello{id, "hi"}) sealed into one token. */
+static void
+build_priv_greet(
+    struct wirebuf *msg,
+    uint32_t        handle,
+    uint32_t        seq,
+    uint32_t        id)
+{
+    uint8_t  mic[GSS_STUB_MIC_LEN], plain[16];
+    uint8_t  token[sizeof(plain) + GSS_STUB_SEAL_OVERHEAD];
+    uint32_t cred_len;
+    size_t   token_len;
+
+    msg->len = 0;
+    put32(msg, g_xid++);
+    put32(msg, 0);                      /* CALL */
+    put32(msg, 2);
+    put32(msg, HELLO_PROG_NUMBER);
+    put32(msg, HELLO_VERS_NUMBER);
+    put32(msg, 1);                      /* GREET */
+    cred_len = put_gss_cred(msg, RPCSEC_GSS_DATA, seq, GSS_SVC_PRIVACY,
+                            &handle);
+
+    gss_stub_mic(msg->data, 24 + 8 + ((cred_len + 3) & ~3u), mic);
+    put32(msg, RPCSEC_GSS_FLAVOR);
+    put32(msg, GSS_STUB_MIC_LEN);
+    put_bytes(msg, mic, GSS_STUB_MIC_LEN);
+
+    {
+        struct wirebuf db = { .len = 0 };
+
+        put32(&db, seq);
+        put32(&db, id);
+        put32(&db, 2);
+        put_bytes(&db, "hi", 2);
+        evpl_test_abort_if(db.len != sizeof(plain), "databody size");
+        memcpy(plain, db.data, db.len);
+    }
+    token_len = gss_stub_seal(plain, sizeof(plain), token, sizeof(token));
+    evpl_test_abort_if(token_len == 0, "seal failed");
+    put32(msg, (uint32_t) token_len);
+    put_bytes(msg, token, (uint32_t) token_len);
+} /* build_priv_greet */
 
 /*
  * One INIT or CONTINUE_INIT exchange.  leg 0 is INIT; leg 1 is CONTINUE_INIT
@@ -1886,6 +1938,257 @@ test_destroy_count_matches_counters_over_churn(void)
     gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
 } /* test_destroy_count_matches_counters_over_churn */
 
+/* ------------------------------------------------------------------ *
+* A request that cannot be answered: its connection is gone, or the
+* application discards it.  The reply is never sealed or signed, the request
+* ends exactly once, and the context is untouched.
+* ------------------------------------------------------------------ */
+
+typedef void (*greet_builder)(
+    struct wirebuf *msg,
+    uint32_t        handle,
+    uint32_t        seq,
+    uint32_t        id);
+
+/* Send a GREET under `handle` and wait until the server is holding it. */
+static void
+reap_hold_greet(
+    greet_builder build,
+    uint32_t      handle,
+    uint32_t      seq)
+{
+    struct wirebuf msg;
+    uint64_t       deadline = now_ms() + REPLY_TIMEOUT_MS;
+
+    build(&msg, handle, seq, GREET_HOLD_ID);
+    evpl_test_abort_if(reap_send_call(g_fd, &msg), "send of the GREET failed");
+    while (!g_held) {
+        test_mbt_continue(g_evpl);
+        evpl_test_abort_if(now_ms() > deadline, "the server never took the call");
+    }
+} /* reap_hold_greet */
+
+/* Answer the held GREET. */
+static void
+reap_release_held(void)
+{
+    struct Hello reply;
+    int          rc;
+
+    reply.id = GREET_HOLD_ID;
+    xdr_set_str_static(&reply, greeting, "late", 4);
+    rc     = g_prog->send_reply_GREET(g_evpl, NULL, &reply, g_held);
+    g_held = NULL;
+    evpl_test_abort_if(rc, "send_reply_GREET failed: %d", rc);
+} /* reap_release_held */
+
+/* Close the client's connection, wait for the server to see it go, and
+ * connect again. */
+static void
+reap_peer_leaves(void)
+{
+    int      before   = g_srv_gone;
+    uint64_t deadline = now_ms() + REPLY_TIMEOUT_MS;
+
+    test_socket_close(g_fd);
+    g_fd = TEST_INVALID_SOCKET;
+    while (g_srv_gone == before) {
+        test_mbt_continue(g_evpl);
+        evpl_test_abort_if(now_ms() > deadline,
+                           "the server never saw the connection close");
+    }
+    g_fd = reap_connect();
+} /* reap_peer_leaves */
+
+struct detach_mark {
+    int                        ended;
+    uint64_t                   mics, wraps;
+    struct evpl_rpc2_gss_stats stats;
+};
+
+static void
+detach_mark_take(struct detach_mark *m)
+{
+    m->ended = g_ended;
+    m->mics  = gss_stub_mic_count();
+    m->wraps = gss_stub_wrap_count();
+    evpl_rpc2_gss_get_stats(&m->stats);
+} /* detach_mark_take */
+
+/* The request ended once, and the provider signed and sealed nothing for it. */
+static void
+detach_expect_unanswered(
+    const char               *what,
+    const struct detach_mark *m)
+{
+    struct evpl_rpc2_gss_stats st;
+
+    evpl_test_abort_if(g_ended != m->ended + 1,
+                       "%s: the request ended %d time(s), expected 1", what,
+                       g_ended - m->ended);
+    evpl_test_abort_if(gss_stub_mic_count() != m->mics,
+                       "%s: a reply was signed for a request nobody can answer",
+                       what);
+    evpl_test_abort_if(gss_stub_wrap_count() != m->wraps,
+                       "%s: a reply was sealed for a request nobody can answer",
+                       what);
+    evpl_rpc2_gss_get_stats(&st);
+    evpl_test_abort_if(st.replies_dropped != m->stats.replies_dropped,
+                       "%s: the reply was counted as a failed wrap", what);
+} /* detach_expect_unanswered */
+
+static void
+reap_detach_setup(uint32_t *handle)
+{
+    reap_limits(0, 0, 0);
+    gss_stub_set_lifetime(EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(handle);
+} /* reap_detach_setup */
+
+/* The reply to a call that is still attached is sealed or signed once. */
+static void
+detach_attached_reply_is_wrapped_once(
+    greet_builder build,
+    int           privacy)
+{
+    struct detach_mark m;
+    uint8_t            results[512];
+    uint32_t           results_len = sizeof(results);
+    uint32_t           h;
+
+    reap_detach_setup(&h);
+    reap_hold_greet(build, h, 1);
+    detach_mark_take(&m);
+    reap_release_held();
+    evpl_test_abort_if(reap_recv_reply(g_fd, results, &results_len) != OUT_SUCCESS,
+                       "the reply to an attached call was not delivered");
+    evpl_test_abort_if(g_ended != m.ended + 1, "the request ended %d time(s)",
+                       g_ended - m.ended);
+    evpl_test_abort_if(gss_stub_wrap_count() != m.wraps + (privacy ? 1 : 0),
+                       "wrap count %llu -> %llu",
+                       (unsigned long long) m.wraps,
+                       (unsigned long long) gss_stub_wrap_count());
+    evpl_test_abort_if(gss_stub_mic_count() != m.mics + (privacy ? 0 : 1),
+                       "mic count %llu -> %llu",
+                       (unsigned long long) m.mics,
+                       (unsigned long long) gss_stub_mic_count());
+    reap_destroy(h, 2);
+} /* detach_attached_reply_is_wrapped_once */
+
+/* The peer disconnects while the call runs.  The reply is dropped before it is
+ * wrapped, and the context, which belongs to the table and not to the
+ * connection, still serves the client's next connection. */
+static void
+detach_reply_after_disconnect_is_dropped(greet_builder build)
+{
+    struct detach_mark m;
+    uint32_t           h;
+
+    reap_detach_setup(&h);
+    reap_hold_greet(build, h, 1);
+    detach_mark_take(&m);
+    reap_peer_leaves();
+    reap_release_held();
+    detach_expect_unanswered("reply after disconnect", &m);
+
+    evpl_test_abort_if(reap_data_call(h, 2) != OUT_SUCCESS,
+                       "the context must outlive the connection that held "
+                       "the request");
+    reap_destroy(h, 3);
+} /* detach_reply_after_disconnect_is_dropped */
+
+/* The application discards the request instead of answering it. */
+static void
+detach_discarded_request_sends_nothing(greet_builder build)
+{
+    struct detach_mark m;
+    uint32_t           h;
+
+    reap_detach_setup(&h);
+    reap_hold_greet(build, h, 1);
+    detach_mark_take(&m);
+    evpl_rpc2_discard_request(g_evpl, g_held);
+    g_held = NULL;
+    detach_expect_unanswered("discarded request", &m);
+
+    /* Nothing was sent for it: a stray reply would be read as the answer to
+     * the next call, which must be CTXPROBLEM. */
+    evpl_test_abort_if(reap_data_call(h ^ 0x5a5a5a5au, 2) != OUT_CTXPROBLEM,
+                       "a reply went out for a discarded request");
+    evpl_test_abort_if(reap_data_call(h, 2) != OUT_SUCCESS,
+                       "the context must survive a discarded request");
+    reap_destroy(h, 3);
+} /* detach_discarded_request_sends_nothing */
+
+static void
+test_attached_reply_is_signed_once_integrity(void)
+{
+    detach_attached_reply_is_wrapped_once(build_integ_greet, 0);
+} /* test_attached_reply_is_signed_once_integrity */
+
+static void
+test_attached_reply_is_sealed_once_privacy(void)
+{
+    detach_attached_reply_is_wrapped_once(build_priv_greet, 1);
+} /* test_attached_reply_is_sealed_once_privacy */
+
+static void
+test_reply_after_disconnect_is_dropped_integrity(void)
+{
+    detach_reply_after_disconnect_is_dropped(build_integ_greet);
+} /* test_reply_after_disconnect_is_dropped_integrity */
+
+static void
+test_reply_after_disconnect_is_dropped_privacy(void)
+{
+    detach_reply_after_disconnect_is_dropped(build_priv_greet);
+} /* test_reply_after_disconnect_is_dropped_privacy */
+
+static void
+test_discarded_request_sends_nothing_integrity(void)
+{
+    detach_discarded_request_sends_nothing(build_integ_greet);
+} /* test_discarded_request_sends_nothing_integrity */
+
+static void
+test_discarded_request_sends_nothing_privacy(void)
+{
+    detach_discarded_request_sends_nothing(build_priv_greet);
+} /* test_discarded_request_sends_nothing_privacy */
+
+/* Disconnected and reaped: the connection check comes before any lookup of the
+ * context, so a reply to a call whose context has since been reaped is dropped
+ * as a detached reply, not as a failed wrap. */
+static void
+test_reply_after_disconnect_and_reap_is_dropped(void)
+{
+    struct evpl_rpc2_gss_stats s0, s1;
+    struct detach_mark         m;
+    uint32_t                   h1, h2;
+
+    reap_purge();
+    reap_reset(1, EVPL_RPC2_GSS_INDEFINITE);
+    reap_establish(&h1);
+    reap_hold_greet(build_integ_greet, h1, 1);
+    reap_peer_leaves();
+
+    evpl_rpc2_gss_get_stats(&s0);
+    reap_sleep_ms(1300);
+    reap_establish(&h2);                           /* INIT sweeps first */
+    evpl_rpc2_gss_get_stats(&s1);
+    evpl_test_abort_if(s1.reaped_idle < s0.reaped_idle + 1,
+                       "the held call's context was not reaped");
+
+    detach_mark_take(&m);
+    reap_release_held();
+    detach_expect_unanswered("reply after disconnect and reap", &m);
+
+    evpl_test_abort_if(reap_data_call(h2, 1) != OUT_SUCCESS,
+                       "a new context must work");
+    reap_destroy(h2, 2);
+    reap_limits(0, 0, 0);
+} /* test_reply_after_disconnect_and_reap_is_dropped */
+
 struct reap_test {
     const char *name;
     void        (*fn)(
@@ -1959,10 +2262,45 @@ static const struct reap_test reap_tests[] = {
       test_destroy_once_for_failed_init },
     { "destroy_count_matches_counters_over_churn",
       test_destroy_count_matches_counters_over_churn },
+    { "attached_reply_is_signed_once_integrity",
+      test_attached_reply_is_signed_once_integrity },
+    { "attached_reply_is_sealed_once_privacy",
+      test_attached_reply_is_sealed_once_privacy },
+    { "reply_after_disconnect_is_dropped_integrity",
+      test_reply_after_disconnect_is_dropped_integrity },
+    { "reply_after_disconnect_is_dropped_privacy",
+      test_reply_after_disconnect_is_dropped_privacy },
+    { "reply_after_disconnect_and_reap_is_dropped",
+      test_reply_after_disconnect_and_reap_is_dropped },
+    { "discarded_request_sends_nothing_integrity",
+      test_discarded_request_sends_nothing_integrity },
+    { "discarded_request_sends_nothing_privacy",
+      test_discarded_request_sends_nothing_privacy },
 };
 
-/* The server side.  Only the in-flight test sends a GREET, and the server holds
- * it, as server_late_reply.c does, until the test releases the reply. */
+static void
+reap_request_end(void *private_data)
+{
+    (void) private_data;
+    g_ended++;
+} /* reap_request_end */
+
+static void
+reap_notify(
+    struct evpl_rpc2_thread *thread,
+    struct evpl_rpc2_conn   *conn,
+    struct evpl_rpc2_notify *notify,
+    void                    *private_data)
+{
+    if (notify->notify_type == EVPL_RPC2_NOTIFY_DISCONNECTED &&
+        conn->server_binding) {
+        g_srv_gone++;
+    }
+} /* reap_notify */
+
+/* The server side.  Only the tests that hold a call send a GREET, and the
+ * server holds it, as server_late_reply.c does, until the test releases the
+ * reply or discards the request. */
 static void
 server_recv_greet(
     struct evpl               *evpl,
@@ -1973,7 +2311,9 @@ server_recv_greet(
     void                      *private_data)
 {
     evpl_test_abort_if(call->id != GREET_HOLD_ID, "unexpected GREET call");
-    g_held = encoding;
+    encoding->request_end_cb      = reap_request_end;
+    encoding->request_end_private = NULL;
+    g_held                        = encoding;
 } /* server_recv_greet */
 
 static void
@@ -2033,7 +2373,7 @@ main(
     endpoint = evpl_endpoint_create(test_address(proto, "127.0.0.1", argv[0]), port);
     evpl_rpc2_server_start(server, proto, endpoint);
 
-    g_thread = evpl_rpc2_thread_init(g_evpl, programs, 1, NULL, NULL);
+    g_thread = evpl_rpc2_thread_init(g_evpl, programs, 1, reap_notify, NULL);
     evpl_rpc2_server_attach(g_thread, server, NULL);
     evpl_rpc2_set_gss_provider(g_thread, gss_stub_provider(), NULL);
 

@@ -137,6 +137,16 @@ uint64_t
 gss_stub_destroyed_while_busy(
     void);
 
+/* How many MICs the provider has signed and how many replies it has sealed,
+ * counting only calls that succeeded. */
+uint64_t
+gss_stub_mic_count(
+    void);
+
+uint64_t
+gss_stub_wrap_count(
+    void);
+
 /* Independent of set_behaviour so a case can steer sealing without disturbing
  * the accept/verify/mic modes the rest of the suite relies on. */
 void
