@@ -91,6 +91,52 @@ uint64_t
 gss_stub_destroy_count(
     void);
 
+/*
+ * Holding a call inside the provider.  While the gate is closed, every
+ * verify_mic() parks (for at most ten seconds) until it is reopened, which
+ * lets a test keep a request in the middle of its crypto and see what rpc2
+ * does around it.  Closing the gate also forgets which threads have parked.
+ */
+void
+gss_stub_crypto_gate(
+    int closed);
+
+/* The same for chosen operations: close the gate so that the nth and every
+ * later call (counted from now) to any of `ops` parks.  ops == 0 opens it.
+ * The order of a request's provider calls is: verify_mic (call header), then
+ * get_mic (reply verifier), then, for integrity, verify_mic (body) or, for
+ * privacy, unwrap; and on the reply, get_mic (integrity) or wrap (privacy). */
+#define GSS_STUB_OP_GET_MIC    0x1u
+#define GSS_STUB_OP_VERIFY_MIC 0x2u
+#define GSS_STUB_OP_WRAP       0x4u
+#define GSS_STUB_OP_UNWRAP     0x8u
+
+void
+gss_stub_crypto_gate_at(
+    unsigned ops,
+    int      nth);
+
+/* Calls parked in the gate now, and the distinct threads that have parked
+ * since it was last closed. */
+int
+gss_stub_crypto_waiting(
+    void);
+
+int
+gss_stub_crypto_waiting_threads(
+    void);
+
+/* Times two per-message calls were inside the provider on the SAME context at
+ * once (rpc2 promises never), and times destroy() ran on a context a call was
+ * still inside (likewise never). */
+uint64_t
+gss_stub_same_context_overlaps(
+    void);
+
+uint64_t
+gss_stub_destroyed_while_busy(
+    void);
+
 /* Independent of set_behaviour so a case can steer sealing without disturbing
  * the accept/verify/mic modes the rest of the suite relies on. */
 void

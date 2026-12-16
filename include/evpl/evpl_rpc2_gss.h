@@ -276,6 +276,27 @@ evpl_rpc2_gss_client_destroy(
  *
  * The provider vtable and provider_arg must outlive the thread.
  *
+ * Threading.  rpc2 never runs two callbacks on one gss_ctx at the same time,
+ * but successive calls on it can come from different threads.  Callbacks for
+ * different contexts overlap:
+ *
+ *   - get_mic, verify_mic, verify_mic_iov, wrap and unwrap overlap every
+ *     callback of other contexts;
+ *   - accept and context_time run with rpc2's context table lock held, so
+ *     they never overlap themselves or each other, but they do overlap the
+ *     per-message calls and destroy of other contexts;
+ *   - destroy runs once, after the last provider call on the context has
+ *     returned, on any rpc2 thread.  It overlaps every callback of other
+ *     contexts, another destroy included.
+ *
+ * State that callbacks share, in provider_arg or in statics, therefore needs
+ * its own synchronization.  A provider with none, over a mechanism that is
+ * thread-safe for distinct contexts (MIT krb5 is), needs nothing more.
+ *
+ * A request whose handler is running does not hold its context: if the
+ * context is reaped meanwhile it is destroyed, and a krb5i or krb5p reply is
+ * dropped.
+ *
  * Contexts are shared by every rpc2 thread and outlive the thread that made
  * them.  A sweep, an eviction or a reap on contact destroys a context through
  * the provider of whichever thread is running, so every rpc2 thread must
