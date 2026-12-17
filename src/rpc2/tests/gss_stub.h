@@ -79,9 +79,25 @@ void
 gss_stub_set_context_time_fails(
     int fails);
 
+/* Make the stub's acceptor_name() fail (nonzero) or work (0, the default). */
+void
+gss_stub_set_acceptor_name_fails(
+    int fails);
+
+/* Number of times the server has called the stub's acceptor_name() since
+ * the process started.  Safe to read from any thread. */
+uint64_t
+gss_stub_acceptor_name_count(
+    void);
+
 /* The stub provider without the optional context_time callback. */
 const struct evpl_rpc2_gss_provider *
 gss_stub_provider_without_lifetime(
+    void);
+
+/* The stub provider without the optional acceptor_name callback. */
+const struct evpl_rpc2_gss_provider *
+gss_stub_provider_without_acceptor_name(
     void);
 
 /* Number of times the server has called the provider's destroy() since the

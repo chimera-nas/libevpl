@@ -37,10 +37,19 @@ extern krb5_error_code encode_krb5_ticket(
     const krb5_ticket *,
     krb5_data **);
 
-#define KRB5_LOCAL_REALM   "TEST.LIBEVPL"
-#define KRB5_LOCAL_SERVICE "libevpl"
-#define KRB5_LOCAL_HOST    "localhost"
-#define KRB5_LOCAL_USER    "conformance"
+#define KRB5_LOCAL_REALM        "TEST.LIBEVPL"
+#define KRB5_LOCAL_SERVICE      "libevpl"
+#define KRB5_LOCAL_HOST         "localhost"
+#define KRB5_LOCAL_USER         "conformance"
+
+#define KRB5_LOCAL_MAX_SERVICES 8
+
+/* One service principal and its key in the realm's keytab. */
+struct krb5_local_service {
+    krb5_principal principal;
+    krb5_keyblock  key;
+    char           name[256];
+};
 
 struct krb5_local {
     krb5_context                ctx;
@@ -65,6 +74,11 @@ struct krb5_local {
      * identity needs, and only the service key can do it. */
     krb5_keyblock               svckey;
 
+    /* Index 0 is the realm's own service (server/svckey above, borrowed);
+     * further entries come from krb5_local_service_add(). */
+    struct krb5_local_service   services[KRB5_LOCAL_MAX_SERVICES];
+    int                         num_services;
+
     int                         iov_enabled;
 };
 
@@ -81,6 +95,8 @@ struct krb5_local_identity {
     krb5_principal     client;
     krb5_ccache        ccache;
     gss_cred_id_t      init_cred;
+    /* The service this identity's ticket names; NULL means the realm's own. */
+    krb5_principal     target;
     int                is_default; /* borrows the realm's ccache and cred */
 };
 
@@ -99,6 +115,7 @@ krb5_local_mint_for(
     struct krb5_local   *kl,
     krb5_principal       client,
     krb5_ccache          ccache,
+    krb5_principal       server,
     const krb5_keyblock *svckey)
 {
     krb5_enc_tkt_part enc;
@@ -132,7 +149,7 @@ krb5_local_mint_for(
     enc.transited.tr_contents.data   = NULL;
     enc.transited.tr_contents.length = 0;
 
-    tkt.server    = kl->server;
+    tkt.server    = server;
     tkt.enc_part2 = &enc;
 
     if (krb5_encrypt_tkt_part(kl->ctx, svckey, &tkt)) {
@@ -144,7 +161,7 @@ krb5_local_mint_for(
     }
 
     creds.client       = client;
-    creds.server       = kl->server;
+    creds.server       = server;
     creds.keyblock     = seskey;
     creds.times        = enc.times;
     creds.ticket_flags = enc.flags;
@@ -269,7 +286,8 @@ krb5_local_create_as(
         goto fail;
     }
 
-    if (krb5_local_mint_for(kl, kl->client, kl->ccache, &svckey)) {
+    if (krb5_local_mint_for(kl, kl->client, kl->ccache, kl->server,
+                            &svckey)) {
         why = "could not mint a service ticket";
         goto fail;
     }
@@ -291,6 +309,19 @@ krb5_local_create_as(
 
     /* Retained on the realm; released in krb5_local_destroy. */
     kl->svckey = svckey;
+
+    kl->services[0].principal = kl->server;
+    kl->services[0].key       = kl->svckey;
+    {
+        char *unparsed = NULL;
+
+        if (krb5_unparse_name(kl->ctx, kl->server, &unparsed) == 0) {
+            snprintf(kl->services[0].name, sizeof(kl->services[0].name), "%s",
+                     unparsed);
+            krb5_free_unparsed_name(kl->ctx, unparsed);
+        }
+    }
+    kl->num_services = 1;
 
     return kl;
 
@@ -360,8 +391,10 @@ krb5_local_identity_create(
         goto fail;
     }
 
-    /* Named for the principal, so two identities never share a ccache. */
-    snprintf(ccname, sizeof(ccname), "MEMORY:evpl_krb5_id_%s", name);
+    /* Named for the principal and the object, so two identities never share
+     * a ccache even when they share a principal and name different services. */
+    snprintf(ccname, sizeof(ccname), "MEMORY:evpl_krb5_id_%s_%p", name,
+             (void *) id);
 
     for (p = ccname; *p; p++) {
         if (*p == '/') {
@@ -373,7 +406,8 @@ krb5_local_identity_create(
         goto fail;
     }
 
-    if (krb5_local_mint_for(kl, id->client, id->ccache, &kl->svckey)) {
+    if (krb5_local_mint_for(kl, id->client, id->ccache, kl->server,
+                            &kl->svckey)) {
         goto fail;
     }
 
@@ -406,6 +440,10 @@ krb5_local_identity_destroy(struct krb5_local_identity *id)
 
         if (id->ccache) {
             krb5_cc_destroy(id->kl->ctx, id->ccache);
+        }
+
+        if (id->target) {
+            krb5_free_principal(id->kl->ctx, id->target);
         }
 
         if (id->client) {
@@ -456,6 +494,137 @@ krb5_local_identity_arg(struct krb5_local_identity *id)
     return id;
 } /* krb5_local_identity_arg */
 
+struct krb5_local_service *
+krb5_local_default_service(struct krb5_local *kl)
+{
+    return kl && kl->num_services ? &kl->services[0] : NULL;
+} /* krb5_local_default_service */
+
+const char *
+krb5_local_service_name(const struct krb5_local_service *svc)
+{
+    return svc ? svc->name : "";
+} /* krb5_local_service_name */
+
+struct krb5_local_service *
+krb5_local_service_add(
+    struct krb5_local *kl,
+    const char        *name)
+{
+    struct krb5_local_service *svc;
+    krb5_keytab_entry          kte;
+    char                       namebuf[128];
+    char                      *slash, *unparsed = NULL;
+
+    if (!kl || !name || kl->num_services == KRB5_LOCAL_MAX_SERVICES ||
+        strlen(name) >= sizeof(namebuf)) {
+        return NULL;
+    }
+
+    strcpy(namebuf, name);
+    slash = strchr(namebuf, '/');
+    if (!slash) {
+        return NULL;
+    }
+    *slash = '\0';
+
+    svc = &kl->services[kl->num_services];
+    memset(svc, 0, sizeof(*svc));
+
+    if (krb5_build_principal(kl->ctx, &svc->principal,
+                             strlen(KRB5_LOCAL_REALM), KRB5_LOCAL_REALM,
+                             namebuf, slash + 1, NULL)) {
+        return NULL;
+    }
+
+    if (krb5_c_make_random_key(kl->ctx, ENCTYPE_AES256_CTS_HMAC_SHA1_96,
+                               &svc->key)) {
+        krb5_free_principal(kl->ctx, svc->principal);
+        return NULL;
+    }
+
+    memset(&kte, 0, sizeof(kte));
+    kte.principal = svc->principal;
+    kte.vno       = 1;
+    kte.key       = svc->key;
+
+    if (krb5_kt_add_entry(kl->ctx, kl->keytab, &kte)) {
+        krb5_free_keyblock_contents(kl->ctx, &svc->key);
+        krb5_free_principal(kl->ctx, svc->principal);
+        return NULL;
+    }
+
+    if (krb5_unparse_name(kl->ctx, svc->principal, &unparsed) == 0) {
+        snprintf(svc->name, sizeof(svc->name), "%s", unparsed);
+        krb5_free_unparsed_name(kl->ctx, unparsed);
+    }
+
+    kl->num_services++;
+    return svc;
+} /* krb5_local_service_add */
+
+int
+krb5_local_accept_any(struct krb5_local *kl)
+{
+    OM_uint32 maj, min;
+
+    if (kl->accept_cred != GSS_C_NO_CREDENTIAL) {
+        gss_release_cred(&min, &kl->accept_cred);
+    }
+
+    /* No principal: the credential accepts with any key in the keytab, which
+     * is what a server started without naming one of its principals does. */
+    maj = gss_krb5_import_cred(&min, NULL, NULL, kl->keytab,
+                               &kl->accept_cred);
+
+    return GSS_ERROR(maj) ? -1 : 0;
+} /* krb5_local_accept_any */
+
+struct krb5_local_identity *
+krb5_local_identity_create_for(
+    struct krb5_local         *kl,
+    const char                *name,
+    struct krb5_local_service *named,
+    struct krb5_local_service *key_of)
+{
+    struct krb5_local_identity *id;
+    OM_uint32                   maj, min;
+
+    if (!named || !key_of) {
+        return NULL;
+    }
+
+    /* Build an ordinary identity, then replace its ticket with one that names
+     * `named` and is sealed with `key_of`'s key. */
+    id = krb5_local_identity_create(kl, name);
+    if (!id) {
+        return NULL;
+    }
+
+    if (krb5_copy_principal(kl->ctx, named->principal, &id->target)) {
+        krb5_local_identity_destroy(id);
+        return NULL;
+    }
+
+    if (id->init_cred != GSS_C_NO_CREDENTIAL) {
+        gss_release_cred(&min, &id->init_cred);
+    }
+
+    if (krb5_local_mint_for(kl, id->client, id->ccache, named->principal,
+                            &key_of->key)) {
+        krb5_local_identity_destroy(id);
+        return NULL;
+    }
+
+    maj = gss_krb5_import_cred(&min, id->ccache, NULL, NULL, &id->init_cred);
+    if (GSS_ERROR(maj)) {
+        krb5_local_identity_destroy(id);
+        return NULL;
+    }
+
+    return id;
+} /* krb5_local_identity_create_for */
+
 void
 krb5_local_destroy(struct krb5_local *kl)
 {
@@ -481,6 +650,10 @@ krb5_local_destroy(struct krb5_local *kl)
     }
 
     if (kl->ctx) {
+        for (int i = 1; i < kl->num_services; i++) {
+            krb5_free_keyblock_contents(kl->ctx, &kl->services[i].key);
+            krb5_free_principal(kl->ctx, kl->services[i].principal);
+        }
         krb5_free_keyblock_contents(kl->ctx, &kl->svckey);
         if (kl->keytab) {
             krb5_kt_close(kl->ctx, kl->keytab);
@@ -780,6 +953,48 @@ krb5_local_context_time(
         EVPL_RPC2_GSS_INDEFINITE : (uint32_t) ttl;
     return 0;
 } /* krb5_local_context_time */
+
+/* The acceptor name is the context's target as the mechanism resolved it:
+ * for krb5, the principal of the keytab entry that decrypted the ticket,
+ * which may differ from the name the ticket carries in the clear. */
+static int
+krb5_local_acceptor_name(
+    void  *arg,
+    void  *gss_ctx,
+    char  *acceptor,
+    size_t acceptor_sz)
+{
+    struct krb5_local_ctx *lc   = gss_ctx;
+    gss_name_t             targ = GSS_C_NO_NAME;
+    gss_buffer_desc        nb   = GSS_C_EMPTY_BUFFER;
+    OM_uint32              min;
+    int                    rc = -1;
+
+    (void) arg;
+
+    if (!acceptor_sz) {
+        return -1;
+    }
+
+    if (gss_inquire_context(&min, lc->ctx, NULL, &targ, NULL, NULL, NULL,
+                            NULL, NULL) != GSS_S_COMPLETE ||
+        targ == GSS_C_NO_NAME) {
+        return -1;
+    }
+
+    if (gss_display_name(&min, targ, &nb, NULL) == GSS_S_COMPLETE) {
+        /* A name that does not fit is a failure, not a shorter name: two
+        * acceptors that differ only past the cut would look the same. */
+        if (nb.length < acceptor_sz) {
+            memcpy(acceptor, nb.value, nb.length);
+            acceptor[nb.length] = '\0';
+            rc                  = 0;
+        }
+        gss_release_buffer(&min, &nb);
+    }
+    gss_release_name(&min, &targ);
+    return rc;
+} /* krb5_local_acceptor_name */
 
 static int
 krb5_local_accept(
@@ -1096,8 +1311,18 @@ krb5_local_p_init(
     *out_len   = 0;
     *complete  = 0;
 
-    snprintf(principal, sizeof(principal), "%s/%s@%s", KRB5_LOCAL_SERVICE,
-             KRB5_LOCAL_HOST, KRB5_LOCAL_REALM);
+    if (id->target) {
+        char *unparsed = NULL;
+
+        if (krb5_unparse_name(id->kl->ctx, id->target, &unparsed)) {
+            return -1;
+        }
+        snprintf(principal, sizeof(principal), "%s", unparsed);
+        krb5_free_unparsed_name(id->kl->ctx, unparsed);
+    } else {
+        snprintf(principal, sizeof(principal), "%s/%s@%s", KRB5_LOCAL_SERVICE,
+                 KRB5_LOCAL_HOST, KRB5_LOCAL_REALM);
+    }
 
     nb.value  = principal;
     nb.length = strlen(principal);
@@ -1353,20 +1578,22 @@ static const struct evpl_rpc2_gss_provider krb5_local_vtable = {
 #ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN
     .verify_mic_iov = krb5_local_p_verify_mic_iov,
 #endif /* ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN */
-    .destroy        = krb5_local_p_destroy,
+    .destroy       = krb5_local_p_destroy,
+    .acceptor_name = krb5_local_acceptor_name,
 };
 
 /* The same vtable with the scattered entry point withheld, so a test can
  * drive rpc2's gathering fallback on a host that does have the IOV
  * extension -- otherwise which path runs is a property of the build. */
 static const struct evpl_rpc2_gss_provider krb5_local_vtable_noiov = {
-    .accept       = krb5_local_accept,
-    .get_mic      = krb5_local_p_get_mic,
-    .verify_mic   = krb5_local_p_verify_mic,
-    .wrap         = krb5_local_p_wrap,
-    .unwrap       = krb5_local_p_unwrap,
-    .context_time = krb5_local_context_time,
-    .destroy      = krb5_local_p_destroy,
+    .accept        = krb5_local_accept,
+    .get_mic       = krb5_local_p_get_mic,
+    .verify_mic    = krb5_local_p_verify_mic,
+    .wrap          = krb5_local_p_wrap,
+    .unwrap        = krb5_local_p_unwrap,
+    .context_time  = krb5_local_context_time,
+    .destroy       = krb5_local_p_destroy,
+    .acceptor_name = krb5_local_acceptor_name,
 };
 
 const struct evpl_rpc2_gss_provider *

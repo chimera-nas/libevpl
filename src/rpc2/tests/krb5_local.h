@@ -103,6 +103,48 @@ void *
 krb5_local_initiator_arg(
     struct krb5_local *kl);
 
+/*
+ * Service keys.
+ *
+ * A server may hold the keys of several service principals in one keytab.
+ * These let a test add such keys, accept with any of them, and build an
+ * initiator whose ticket names one service and is encrypted with another's
+ * key -- which is what a sender who holds only the second key can forge.
+ */
+struct krb5_local_service;
+
+/* The realm's own service, "libevpl/localhost@TEST.LIBEVPL". */
+struct krb5_local_service *
+krb5_local_default_service(
+    struct krb5_local *kl);
+
+/* Add "svc/host" with a fresh AES-256 key to the realm's MEMORY: keytab.
+ * Owned by the realm.  NULL on failure. */
+struct krb5_local_service *
+krb5_local_service_add(
+    struct krb5_local *kl,
+    const char        *name);
+
+/* "svc/host@TEST.LIBEVPL" for a service; static storage in the service. */
+const char *
+krb5_local_service_name(
+    const struct krb5_local_service *svc);
+
+/* Re-import the acceptor credential so that it accepts with any key in the
+ * keytab, as a server holding several service keys does.  0 on success. */
+int
+krb5_local_accept_any(
+    struct krb5_local *kl);
+
+/* An initiator identity whose ticket names `named` and is encrypted with the
+ * key of `key_of`.  Pass the same service twice for an honest ticket. */
+struct krb5_local_identity *
+krb5_local_identity_create_for(
+    struct krb5_local         *kl,
+    const char                *name,
+    struct krb5_local_service *named,
+    struct krb5_local_service *key_of);
+
 const struct evpl_rpc2_gss_provider *
 krb5_local_provider(
     void);
