@@ -2418,6 +2418,12 @@ evpl_http_event(
                 evpl_http2_recv(http_conn);
                 break;
             }
+#else  /* ifdef HAVE_NGHTTP2 */
+            /* Without HTTP/2 there is no preface to sniff for: a plain TCP
+             * server connection is HTTP/1 from its first byte. */
+            if (http_conn->proto == EVPL_HTTP_PROTO_UNKNOWN) {
+                http_conn->proto = EVPL_HTTP_PROTO_H1;
+            }
 #endif /* ifdef HAVE_NGHTTP2 */
 
             if (http_conn->is_server) {
