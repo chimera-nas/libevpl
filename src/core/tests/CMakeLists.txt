@@ -6,6 +6,24 @@ unit_test(core init_no_config init_no_config.c)
 unit_test_all_mechs(core destroy_pending destroy_pending.c)
 unit_test_all_mechs(core listener_lifetime listener_lifetime.c)
 
+# Listen and connect inside named network namespaces under /run/netns, with a
+# label on the listen.  The test puts itself in a network and a mount
+# namespace of its own before it binds anything, so it is registered without
+# the netns wrapper and needs no port lock.  Creating namespaces needs root;
+# the test exits 77 when it cannot, which ctest reports as skipped.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(core_netns_listen netns_listen.c)
+    target_link_libraries(core_netns_listen evpl)
+    if (HAVE_SPDK)
+        target_link_libraries(core_netns_listen ${SPDK_LINK_TARGETS})
+    endif()
+    add_test(NAME libevpl/core/netns_listen COMMAND $<TARGET_FILE:core_netns_listen>)
+    set_tests_properties(libevpl/core/netns_listen PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60
+        ENVIRONMENT "TEST_FILE=${CMAKE_CURRENT_SOURCE_DIR}/netns_listen.c")
+endif()
+
 # RDMA operations left on a bind as it is torn down complete exactly once,
 # before its DISCONNECTED notification, and give back their buffers.  Over
 # the RDMA transports that need no device; the RDMA CM equivalent is

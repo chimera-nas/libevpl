@@ -678,6 +678,8 @@ evpl_ipc_callback(
         if (request->binding->enabled) {
             new_bind = evpl_bind_prepare(evpl, request->protocol,
                                          request->local_address, request->remote_address);
+            new_bind->listen_id = request->listen_id;
+            memcpy(new_bind->label, request->label, sizeof(new_bind->label));
             request->binding->attach_callback(evpl, new_bind,
                                               &new_bind->notify_callback,
                                               &new_bind->segment_callback,

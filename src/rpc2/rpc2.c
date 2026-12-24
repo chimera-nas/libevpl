@@ -1476,11 +1476,6 @@ evpl_rpc2_send_reply_success(
 #define EVPL_GSS_S_CONTINUE_NEEDED  0x00000001u
 #define EVPL_GSS_S_FAILURE          0x000d0000u
 
-/* Additional auth_stat values defined by RPCSEC_GSS (RFC 2203 sec 5).
- * The client treats these as "discard the context and re-establish". */
-#define RPCSEC_GSS_CREDPROBLEM      13
-#define RPCSEC_GSS_CTXPROBLEM       14
-
 /* Headroom reserved at the front of an init-response buffer for the RPC
  * reply header plus an RPCSEC_GSS verifier (a GSS MIC). */
 #define EVPL_RPC2_GSS_REPLY_RESERVE 1024
@@ -1489,46 +1484,50 @@ evpl_rpc2_send_reply_success(
 #define EVPL_RPC2_GSS_INIT_SWEEP    16
 
 struct evpl_rpc2_gss_context {
-    uint32_t                      handle; /* server-minted; uthash key */
-    void                         *gss_ctx; /* provider context cookie */
+    uint32_t                             handle; /* server-minted; uthash key */
+    void                                *gss_ctx; /* provider context cookie */
     /* References: one for membership of the table, one for each request that
      * is using the context.  The provider's context is destroyed, and this
      * structure freed, when the last is dropped, so a context that is reaped
      * while a call is in the middle of its crypto stays valid until that call
      * is done with it.  Taken under evpl_rpc2_gss_lock; dropped anywhere. */
-    _Atomic uint32_t              refs;
+    _Atomic uint32_t                     refs;
     /* Set, under evpl_rpc2_gss_lock, when the context leaves the table.  Such
      * a context can no longer be found by handle. */
-    int                           unlinked;
+    int                                  unlinked;
     /* Serializes the provider's per-message calls (get_mic, verify_mic, wrap,
      * unwrap) on this context's gss_ctx, so one gss_ctx_id_t is never used
      * from two threads at once whatever the provider promises.  Calls on
      * different contexts run in parallel.  Never held while taking
      * evpl_rpc2_gss_lock. */
-    evpl_mutex_t                  use_lock;
-    int                           established;
-    uint32_t                      service; /* last service seen (informational) */
+    evpl_mutex_t                         use_lock;
+    int                                  established;
+    uint32_t                             service; /* last service seen (informational) */
     /* Sliding replay window: seq_high is the largest accepted seq_num;
      * bit i of seq_mask marks (seq_high - i) as already seen. */
-    uint32_t                      seq_high;
-    uint64_t                      seq_mask;
-    char                          principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
+    uint32_t                             seq_high;
+    uint64_t                             seq_mask;
+    char                                 principal[EVPL_RPC2_GSS_PRINCIPAL_MAX];
     /* The accepting side's name as the provider reported it at completion. */
-    char                          acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
-    uint64_t                      expiry_ns; /* monotonic; 0 = no expiry */
-    uint64_t                      last_used_ns; /* monotonic */
+    char                                 acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
+    uint64_t                             expiry_ns; /* monotonic; 0 = no expiry */
+    uint64_t                             last_used_ns; /* monotonic */
     /* Eviction at the cap takes the head of lru (least recently used).  The
      * sweep walks age (insertion order) from a rolling cursor and applies both
      * the expiry test and the idle test, so it also visits contexts that were
      * used recently. */
-    struct evpl_rpc2_gss_context *lru_prev, *lru_next;
-    struct evpl_rpc2_gss_context *age_prev, *age_next;
+    struct evpl_rpc2_gss_context        *lru_prev, *lru_next;
+    struct evpl_rpc2_gss_context        *age_prev, *age_next;
     /* RPCSEC_GSS handles are server-global (a context established on one
      * connection may be presented on another -- NFSv4.1 session trunking /
      * BIND_CONN_TO_SESSION), so the table below is process-wide rather than
      * per-connection.  Contexts outlive connections.  A context is reclaimed
-     * by DESTROY, by expiry, by the idle sweep, or by eviction at the cap. */
-    struct UT_hash_handle         hh;
+     * by DESTROY, by expiry, by the idle sweep, by eviction at the cap, or by
+     * evpl_rpc2_gss_revoke_acceptor.  The provider that accepted it is kept
+     * so that it can be destroyed on any thread, an rpc2 thread or not. */
+    const struct evpl_rpc2_gss_provider *provider;
+    void                                *provider_arg;
+    struct UT_hash_handle                hh;
 };
 
 /*
@@ -1910,7 +1909,7 @@ evpl_rpc2_gss_ctx_lookup(uint32_t handle)
 } /* evpl_rpc2_gss_ctx_lookup */
 
 static struct evpl_rpc2_gss_context *
-evpl_rpc2_gss_ctx_create(void)
+evpl_rpc2_gss_ctx_create(struct evpl_rpc2_thread *thread)
 {
     struct evpl_rpc2_gss_context *ctx = evpl_zalloc(sizeof(*ctx));
 
@@ -1920,6 +1919,8 @@ evpl_rpc2_gss_ctx_create(void)
     } while (ctx->handle == 0 || evpl_rpc2_gss_ctx_lookup(ctx->handle));
 
     ctx->last_used_ns = evpl_rpc2_gss_now_ns();
+    ctx->provider     = thread->gss_provider;
+    ctx->provider_arg = thread->gss_provider_arg;
     atomic_store(&ctx->refs, 1);       /* the table's */
     evpl_mutex_init(&ctx->use_lock, NULL);
     HASH_ADD(hh, evpl_rpc2_gss_table, handle, sizeof(ctx->handle), ctx);
@@ -1944,11 +1945,17 @@ evpl_rpc2_gss_ctx_put(
     struct evpl_rpc2_thread      *thread,
     struct evpl_rpc2_gss_context *ctx)
 {
+    /* thread may be NULL: evpl_rpc2_gss_revoke_acceptor drops the table's
+     * reference from outside any rpc2 thread, and the last reference may be
+     * dropped on another thread than the one that accepted the context, so
+     * the provider comes from the context. */
+    (void) thread;
+
     if (atomic_fetch_sub(&ctx->refs, 1) != 1) {
         return;
     }
-    if (ctx->gss_ctx && thread->gss_provider && thread->gss_provider->destroy) {
-        thread->gss_provider->destroy(thread->gss_provider_arg, ctx->gss_ctx);
+    if (ctx->gss_ctx && ctx->provider && ctx->provider->destroy) {
+        ctx->provider->destroy(ctx->provider_arg, ctx->gss_ctx);
     }
     evpl_mutex_destroy(&ctx->use_lock);
     evpl_free(ctx);
@@ -1958,7 +1965,8 @@ evpl_rpc2_gss_ctx_put(
  * Remove a context from the table and drop the table's reference.  The
  * context can no longer be found by handle; if a request is still using it,
  * it lives until that request is done.  Caller holds evpl_rpc2_gss_lock.
- * Calling it again for a context already removed does nothing.
+ * Calling it again for a context already removed does nothing.  thread may
+ * be NULL (see evpl_rpc2_gss_ctx_put).
  */
 static void
 evpl_rpc2_gss_ctx_unlink(
@@ -2153,6 +2161,40 @@ evpl_rpc2_gss_evict_over_cap(
         evpl_rpc2_gss_ctx_unlink(thread, oldest);
     }
 } /* evpl_rpc2_gss_evict_over_cap */
+
+/*
+ * End every established context whose acceptor is `acceptor`.  A client
+ * that presents the handle of such a context afterwards gets
+ * RPCSEC_GSS_CTXPROBLEM and has to establish a new one, which takes a key the
+ * server still holds.  The connections, and whatever the upper protocol keeps
+ * per client, are untouched.
+ */
+SYMBOL_EXPORT int
+evpl_rpc2_gss_revoke_acceptor(const char *acceptor)
+{
+    struct evpl_rpc2_gss_context *ctx, *tmp;
+    int                           revoked = 0;
+
+    if (!acceptor || !acceptor[0]) {
+        return 0;
+    }
+
+    evpl_mutex_lock(&evpl_rpc2_gss_lock);
+    HASH_ITER(hh, evpl_rpc2_gss_table, ctx, tmp)
+    {
+        if (ctx->established && strcmp(ctx->acceptor, acceptor) == 0) {
+            evpl_rpc2_gss_ctx_unlink(NULL, ctx);
+            revoked++;
+        }
+    }
+    evpl_mutex_unlock(&evpl_rpc2_gss_lock);
+
+    if (revoked) {
+        evpl_rpc2_info("rpcsec_gss: revoked %d context(s) of acceptor '%s'",
+                       revoked, acceptor);
+    }
+    return revoked;
+} /* evpl_rpc2_gss_revoke_acceptor */
 
 /*
  * Connection teardown does NOT reap GSS contexts.  RPCSEC_GSS context handles
@@ -2855,7 +2897,7 @@ evpl_rpc2_gss_handle_init(
             evpl_rpc2_send_reply_denied(evpl, request, RPCSEC_GSS_CTXPROBLEM);
             return;
         }
-        ctx = evpl_rpc2_gss_ctx_create();
+        ctx = evpl_rpc2_gss_ctx_create(thread);
     } else {
         uint32_t handle = 0;
 

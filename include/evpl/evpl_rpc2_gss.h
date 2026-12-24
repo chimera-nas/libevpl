@@ -308,7 +308,8 @@ evpl_rpc2_gss_client_destroy(
  *     lock held, so they never overlap themselves or each other, but they
  *     do overlap the per-message calls and destroy of other contexts;
  *   - destroy runs once, after the last provider call on the context has
- *     returned, on any rpc2 thread.  It overlaps every callback of other
+ *     returned, on any rpc2 thread or on the thread that called
+ *     evpl_rpc2_gss_revoke_acceptor.  It overlaps every callback of other
  *     contexts, another destroy included.
  *
  * State that callbacks share, in provider_arg or in statics, therefore needs
@@ -320,10 +321,10 @@ evpl_rpc2_gss_client_destroy(
  * dropped.
  *
  * Contexts are shared by every rpc2 thread and outlive the thread that made
- * them.  A sweep, an eviction or a reap on contact destroys a context through
- * the provider of whichever thread is running, so every rpc2 thread must
- * register the same provider, or an equivalent one with interchangeable
- * provider_arg.
+ * them.  A context is destroyed through the provider that accepted it, but
+ * calls on it can arrive on any rpc2 thread and use that thread's provider,
+ * so every rpc2 thread must register the same provider, or an equivalent one
+ * with interchangeable provider_arg.
  */
 EVPL_RPC2_API void
 evpl_rpc2_set_gss_provider(
@@ -385,3 +386,17 @@ evpl_rpc2_gss_test_advance_clock(
 EVPL_RPC2_API void
 evpl_rpc2_gss_get_stats(
     struct evpl_rpc2_gss_stats *stats);
+
+/*
+ * End every established server-side context whose acceptor -- the service
+ * principal whose key accepted it -- is `acceptor`.  Use it after removing
+ * that principal's keys, so that contexts accepted under them end at once: a
+ * client presenting such a handle gets RPCSEC_GSS_CTXPROBLEM and must
+ * establish a new context.  A context a call is still using is destroyed
+ * when that call is done, and a krb5i or krb5p reply to it is dropped, as
+ * for a reaped context.  Connections are not closed.  Safe to call from any
+ * thread.  Returns the number of contexts ended.
+ */
+EVPL_RPC2_API int
+evpl_rpc2_gss_revoke_acceptor(
+    const char *acceptor);
