@@ -296,7 +296,10 @@ evpl_rpc2_gss_client_destroy(
  * once per rpc2 thread).  Passing NULL disables RPCSEC_GSS on the thread:
  * flavor-6 calls are then rejected with AUTH_REJECTEDCRED.
  *
- * The provider vtable and provider_arg must outlive the thread.
+ * The provider vtable and provider_arg must outlive the thread and every
+ * context accepted through them.  Contexts stay in a process-wide table after
+ * the thread is gone, and destroying one calls the provider that accepted it,
+ * so in practice keep both valid for the life of the process.
  *
  * Threading.  rpc2 never runs two callbacks on one gss_ctx at the same time,
  * but successive calls on it can come from different threads.  Callbacks for
