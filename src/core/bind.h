@@ -59,6 +59,11 @@ struct evpl_bind {
 
     struct evpl_address    *local;
     struct evpl_address    *remote;
+
+    /* Set on a listening bind by evpl_listen_ns() and copied onto each bind
+     * it accepts; "" and 0 otherwise. */
+    uint64_t                listen_id;
+    char                    label[EVPL_LABEL_MAX];
     /* protocol specific private data follows */
 };
 

@@ -16,7 +16,10 @@
 #include "core/evpl_shared.h"
 #include "core/evpl.h"
 
-static evpl_mutex_t EvplListenerLock = EVPL_MUTEX_INITIALIZER;
+static evpl_mutex_t         EvplListenerLock = EVPL_MUTEX_INITIALIZER;
+
+/* Ids handed out by evpl_listen_ns(), unique in the process; 0 is never one. */
+static atomic_uint_fast64_t EvplListenId = 1;
 
 void
 evpl_listener_binding_release(struct evpl_listener_binding *binding)
@@ -135,7 +138,9 @@ evpl_listener_accept(
     request->protocol       = listen_bind->protocol;
     request->binding        = binding;
     atomic_fetch_add_explicit(&binding->refs, 1, memory_order_relaxed);
-    request->accepted = accepted;
+    request->accepted  = accepted;
+    request->listen_id = listen_bind->listen_id;
+    memcpy(request->label, listen_bind->label, sizeof(request->label));
 
     evpl_mutex_lock(&binding->evpl->lock);
     DL_APPEND(binding->evpl->connect_requests, request);
@@ -160,6 +165,78 @@ evpl_listen_complete(struct evpl_listen_request *request)
     }
 } /* evpl_listen_complete */
 
+/* The listening bind of an evpl_unlisten() is gone, and with it its socket:
+ * complete the requests that wait for it. */
+static void
+evpl_listener_unlisten_notify(
+    struct evpl        *evpl,
+    struct evpl_bind   *bind,
+    struct evpl_notify *notify,
+    void               *private_data)
+{
+    struct evpl_listener       *listener = private_data;
+    struct evpl_listen_request *request;
+
+    (void) evpl;
+
+    if (notify->notify_type != EVPL_NOTIFY_DISCONNECTED) {
+        return;
+    }
+
+    /* One request at a time, each looked up afresh: completing a request
+     * frees it. */
+    for (;;) {
+        DL_SEARCH_SCALAR(listener->unlistening, request, listen_id,
+                         bind->listen_id);
+        if (!request) {
+            break;
+        }
+        DL_DELETE(listener->unlistening, request);
+        request->status = 0;
+        evpl_listen_complete(request);
+    }
+} /* evpl_listener_unlisten_notify */
+
+/* Close the listening bind of one evpl_listen_ns() call.  Runs on the
+ * listener thread, which owns listener->binds.  Returns ENOENT, to complete
+ * the request now, or 0 when the request waits for the bind to close. */
+static int
+evpl_listener_unlisten_bind(
+    struct evpl                *evpl,
+    struct evpl_listener       *listener,
+    struct evpl_listen_request *request)
+{
+    struct evpl_bind *bind;
+
+    if (!request->listen_id) {
+        return ENOENT;
+    }
+
+    for (int i = 0; i < listener->num_binds; i++) {
+        bind = listener->binds[i];
+
+        if (bind->listen_id != request->listen_id) {
+            continue;
+        }
+
+        if (i + 1 < listener->num_binds) {
+            memmove(&listener->binds[i], &listener->binds[i + 1],
+                    (listener->num_binds - i - 1) * sizeof(*listener->binds));
+        }
+        listener->num_binds--;
+
+        /* The close is deferred; the request completes from the bind's
+         * DISCONNECTED notification, which follows the protocol's close of
+         * the socket, so the address is free when evpl_unlisten returns. */
+        DL_APPEND(listener->unlistening, request);
+        bind->notify_callback = evpl_listener_unlisten_notify;
+        evpl_close(evpl, bind);
+        return 0;
+    }
+
+    return ENOENT;
+} /* evpl_listener_unlisten_bind */
+
 static void
 evpl_listener_callback(
     struct evpl          *evpl,
@@ -169,6 +246,7 @@ evpl_listener_callback(
     struct evpl_listen_request *request;
     struct evpl_bind           *bind;
     struct evpl_protocol       *proto;
+    struct evpl_netns_scope     scope;
     int                         closing;
 
     for (;;) {
@@ -183,9 +261,19 @@ evpl_listener_callback(
             break;
         }
         if (closing) {
-            evpl_address_release(request->address);
+            if (request->address) {
+                evpl_address_release(request->address);
+            }
             request->status = ECANCELED;
             evpl_listen_complete(request);
+            continue;
+        }
+
+        if (request->unlisten) {
+            request->status = evpl_listener_unlisten_bind(evpl, listener, request);
+            if (request->status) {
+                evpl_listen_complete(request);
+            }
             continue;
         }
 
@@ -198,8 +286,13 @@ evpl_listener_callback(
          * entirely. A non-zero return -- or a NULL method, as for every
          * protocol other than io_uring_tcp -- is not an error: it means
          * "fall through to the centralized single-bind path".
+         *
+         * A listen from evpl_listen_ns() always takes the centralized path:
+         * evpl_unlisten() finds it among listener->binds, its label and id
+         * live on that one bind, and the namespace scope below covers only
+         * this thread.
          */
-        if (proto->listen_distributed &&
+        if (!request->listen_id && proto->listen_distributed &&
             proto->listen_distributed(listener, request->protocol_id,
                                       request->address) == 0) {
             request->status = 0;
@@ -207,10 +300,27 @@ evpl_listener_callback(
             continue;
         }
 
+        request->status = evpl_netns_scope_enter(&scope, request->netns_path);
+        if (request->status) {
+            evpl_address_release(request->address);
+            evpl_listen_complete(request);
+            continue;
+        }
+
         bind                  = evpl_bind_prepare(evpl, proto, request->address, NULL);
         bind->accept_callback = evpl_listener_accept;
         bind->private_data    = listener;
-        request->status       = bind->protocol->listen(evpl, bind);
+        bind->listen_id       = request->listen_id;
+        memcpy(bind->label, request->label, sizeof(bind->label));
+        errno           = 0;
+        request->status = bind->protocol->listen(evpl, bind);
+        /* evpl_listen_ns() reports the cause; a protocol's listen returns -1
+         * and leaves it in errno.  Read it before anything else runs.  A
+         * plain evpl_listen keeps the protocol's own value. */
+        if (request->status < 0 && request->listen_id) {
+            request->status = errno ? errno : EIO;
+        }
+        evpl_netns_scope_leave(&scope);
         if (request->status) {
             evpl_bind_abort(evpl, bind);
         } else {
@@ -506,6 +616,127 @@ evpl_listen_async(
     }
 } /* evpl_listen_async */
 
+/* Queue a request on the listener thread and wait for it.  The synchronous
+ * convenience is only for callers outside reactors. */
+static int
+evpl_listen_request_wait(
+    struct evpl_listener       *listener,
+    enum evpl_protocol_id       protocol_id,
+    struct evpl_endpoint       *endpoint,
+    struct evpl_listen_request *request)
+{
+    int status;
+
+    evpl_mutex_init(&request->lock, NULL);
+    evpl_cond_init(&request->cond, NULL);
+    if (request->unlisten) {
+        evpl_mutex_lock(&EvplListenerLock);
+        if (listener->closing) {
+            status = ECANCELED;
+        } else {
+            DL_APPEND(listener->requests, request);
+            evpl_ring_doorbell(&listener->doorbell);
+            status = 0;
+        }
+        evpl_mutex_unlock(&EvplListenerLock);
+    } else {
+        status = evpl_listen_submit(listener, protocol_id, endpoint, request);
+    }
+    if (!status) {
+        evpl_mutex_lock(&request->lock);
+        while (!request->complete) {
+            evpl_cond_wait(&request->cond, &request->lock);
+        }
+        status = request->status;
+        evpl_mutex_unlock(&request->lock);
+    }
+    evpl_cond_destroy(&request->cond);
+    evpl_mutex_destroy(&request->lock);
+    return status;
+} /* evpl_listen_request_wait */
+
+SYMBOL_EXPORT int
+evpl_listen_ns(
+    struct evpl_listener *listener,
+    enum evpl_protocol_id protocol_id,
+    struct evpl_endpoint *endpoint,
+    const char           *netns_name,
+    const char           *label,
+    uint64_t             *listen_id)
+{
+    struct evpl_listen_request *request;
+    int                         status;
+
+    if (!listen_id) {
+        return EINVAL;
+    }
+    if (label && strlen(label) >= EVPL_LABEL_MAX) {
+        return EINVAL;
+    }
+    if (evpl_current_spdk_thread()) {
+        return EWOULDBLOCK;
+    }
+
+    request = evpl_zalloc(sizeof(*request));
+
+    if (netns_name) {
+        status = evpl_netns_path(request->netns_path, sizeof(request->netns_path),
+                                 netns_name);
+        if (!status && protocol_id != EVPL_STREAM_SOCKET_TCP) {
+            status = ENOTSUP;
+        }
+        if (status) {
+            evpl_free(request);
+            return status;
+        }
+    }
+    if (label) {
+        memcpy(request->label, label, strlen(label) + 1);
+    }
+    request->listen_id = atomic_fetch_add_explicit(&EvplListenId, 1,
+                                                   memory_order_relaxed);
+
+    status = evpl_listen_request_wait(listener, protocol_id, endpoint, request);
+    if (!status) {
+        *listen_id = request->listen_id;
+    }
+    evpl_free(request);
+    return status;
+} /* evpl_listen_ns */
+
+SYMBOL_EXPORT int
+evpl_unlisten(
+    struct evpl_listener *listener,
+    uint64_t              listen_id)
+{
+    struct evpl_listen_request *request;
+    int                         status;
+
+    if (evpl_current_spdk_thread()) {
+        return EWOULDBLOCK;
+    }
+
+    request            = evpl_zalloc(sizeof(*request));
+    request->unlisten  = 1;
+    request->listen_id = listen_id;
+
+    status = evpl_listen_request_wait(listener, 0, NULL, request);
+    evpl_free(request);
+    return status;
+} /* evpl_unlisten */
+
+SYMBOL_EXPORT const char *
+evpl_bind_get_label(const struct evpl_bind *bind)
+{
+    return bind->label;
+} /* evpl_bind_get_label */
+
+SYMBOL_EXPORT uint64_t
+evpl_bind_get_listen_id(const struct evpl_bind *bind)
+{
+    return bind->listen_id;
+} /* evpl_bind_get_listen_id */
+
 SYMBOL_EXPORT int
 evpl_listen(
     struct evpl_listener *listener,
@@ -519,20 +750,10 @@ evpl_listen(
     if (evpl_current_spdk_thread()) {
         return EWOULDBLOCK;
     }
+    /* No namespace, no label and listen id 0: the protocol may still spread
+     * the listen over its workers, and accepted binds carry nothing. */
     request = evpl_zalloc(sizeof(*request));
-    evpl_mutex_init(&request->lock, NULL);
-    evpl_cond_init(&request->cond, NULL);
-    status = evpl_listen_submit(listener, protocol_id, endpoint, request);
-    if (!status) {
-        evpl_mutex_lock(&request->lock);
-        while (!request->complete) {
-            evpl_cond_wait(&request->cond, &request->lock);
-        }
-        status = request->status;
-        evpl_mutex_unlock(&request->lock);
-    }
-    evpl_cond_destroy(&request->cond);
-    evpl_mutex_destroy(&request->lock);
+    status  = evpl_listen_request_wait(listener, protocol_id, endpoint, request);
     evpl_free(request);
     return status ? -1 : 0;
 } /* evpl_listen */

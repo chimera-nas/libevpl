@@ -14,6 +14,7 @@
 
 
 #include "core/core.h"
+#include "core/netns.h"
 
 struct evpl_thread_config {
     unsigned int core_mech;
@@ -278,6 +279,13 @@ struct evpl_listen_request {
      * this is the only channel a backend failure has. */
     int                         status;
     struct evpl_address        *address;
+    /* Set by evpl_listen_ns(): the /run/netns path to listen in ("" for the
+     * listener thread's own), and the label and id given to the bind. */
+    char                        netns_path[EVPL_NETNS_PATH_MAX];
+    char                        label[EVPL_LABEL_MAX];
+    uint64_t                    listen_id;
+    /* An evpl_unlisten() request for listen_id rather than a listen. */
+    int                         unlisten;
     struct evpl_listen_request *prev;
     struct evpl_listen_request *next;
 };
@@ -299,6 +307,10 @@ struct evpl_connect_request {
     struct evpl_protocol         *protocol;
     struct evpl_listener_binding *binding;
     void                         *accepted;
+    /* Copied by value from the listening bind: evpl_unlisten() may free that
+     * bind before the worker runs this request. */
+    uint64_t                      listen_id;
+    char                          label[EVPL_LABEL_MAX];
     struct evpl_connect_request  *prev;
     struct evpl_connect_request  *next;
 };
@@ -350,6 +362,9 @@ struct evpl_listener {
     int                            num_binds;
     int                            max_binds;
     struct evpl_listen_request    *requests;
+    /* evpl_unlisten() requests waiting for their listening bind to close;
+     * touched only on the listener thread. */
+    struct evpl_listen_request    *unlistening;
     struct evpl_listener_binding **attached;
     int                            num_attached;
     int                            max_attached;

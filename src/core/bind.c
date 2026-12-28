@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include <errno.h>
+#include <string.h>
 #include <utlist.h>
 
 #include "core/macros.h"
@@ -12,26 +13,18 @@
 #include "core/endpoint.h"
 #include "core/evpl.h"
 
-SYMBOL_EXPORT struct evpl_bind *
-evpl_connect(
-    struct evpl            *evpl,
-    enum evpl_protocol_id   protocol_id,
-    struct evpl_endpoint   *local_endpoint,
-    struct evpl_endpoint   *remote_endpoint,
-    evpl_notify_callback_t  notify_callback,
-    evpl_segment_callback_t segment_callback,
-    void                   *private_data)
+/* Check the endpoints against the protocol and resolve them.  Returns 0 with
+ * *local (NULL without a local endpoint) and *remote held, or -1 after
+ * logging. */
+static int
+evpl_connect_resolve(
+    struct evpl_protocol *protocol,
+    struct evpl_endpoint *local_endpoint,
+    struct evpl_endpoint *remote_endpoint,
+    struct evpl_address **local,
+    struct evpl_address **remote)
 {
-    struct evpl_bind     *bind;
-    struct evpl_protocol *protocol = evpl_shared->protocol[protocol_id];
-    struct evpl_address  *local    = NULL, *remote;
-
-    if (!protocol) {
-        return NULL;
-    }
-
-    evpl_core_abort_if(!protocol->connect,
-                       "Called evpl_connect with non-connection oriented protocol");
+    *local = NULL;
 
     /* A recoverable error rather than an abort: the address usually comes
      * from configuration, so a mismatch is bad input, not a bug.  Left
@@ -44,15 +37,15 @@ evpl_connect(
             protocol->name,
             evpl_endpoint_kind_name(remote_endpoint->kind),
             remote_endpoint->address);
-        return NULL;
+        return -1;
     }
 
-    remote = evpl_endpoint_resolve(remote_endpoint);
+    *remote = evpl_endpoint_resolve(remote_endpoint);
 
-    if (unlikely(!remote)) {
+    if (unlikely(!*remote)) {
         evpl_core_error("evpl_connect: failed to resolve '%s'",
                         remote_endpoint->address);
-        return NULL;
+        return -1;
     }
 
     if (local_endpoint) {
@@ -60,19 +53,34 @@ evpl_connect(
             evpl_core_error(
                 "evpl_connect: local endpoint '%s' does not match protocol %s",
                 local_endpoint->address, protocol->name);
-            evpl_address_release(remote);
-            return NULL;
+            evpl_address_release(*remote);
+            return -1;
         }
 
-        local = evpl_endpoint_resolve(local_endpoint);
+        *local = evpl_endpoint_resolve(local_endpoint);
 
-        if (unlikely(!local)) {
+        if (unlikely(!*local)) {
             evpl_core_error("evpl_connect: failed to resolve local '%s'",
                             local_endpoint->address);
-            evpl_address_release(remote);
-            return NULL;
+            evpl_address_release(*remote);
+            return -1;
         }
     }
+
+    return 0;
+} /* evpl_connect_resolve */
+
+static struct evpl_bind *
+evpl_connect_start(
+    struct evpl            *evpl,
+    struct evpl_protocol   *protocol,
+    struct evpl_address    *local,
+    struct evpl_address    *remote,
+    evpl_notify_callback_t  notify_callback,
+    evpl_segment_callback_t segment_callback,
+    void                   *private_data)
+{
+    struct evpl_bind *bind;
 
     bind                   = evpl_bind_prepare(evpl, protocol, local, remote);
     bind->notify_callback  = notify_callback;
@@ -82,7 +90,110 @@ evpl_connect(
     bind->protocol->connect(evpl, bind);
 
     return bind;
+} /* evpl_connect_start */
+
+SYMBOL_EXPORT struct evpl_bind *
+evpl_connect(
+    struct evpl            *evpl,
+    enum evpl_protocol_id   protocol_id,
+    struct evpl_endpoint   *local_endpoint,
+    struct evpl_endpoint   *remote_endpoint,
+    evpl_notify_callback_t  notify_callback,
+    evpl_segment_callback_t segment_callback,
+    void                   *private_data)
+{
+    struct evpl_protocol *protocol = evpl_shared->protocol[protocol_id];
+    struct evpl_address  *local, *remote;
+
+    if (!protocol) {
+        return NULL;
+    }
+
+    evpl_core_abort_if(!protocol->connect,
+                       "Called evpl_connect with non-connection oriented protocol");
+
+    if (evpl_connect_resolve(protocol, local_endpoint, remote_endpoint,
+                             &local, &remote)) {
+        return NULL;
+    }
+
+    return evpl_connect_start(evpl, protocol, local, remote,
+                              notify_callback, segment_callback, private_data);
 } /* evpl_connect */
+
+SYMBOL_EXPORT struct evpl_bind *
+evpl_connect_ns(
+    struct evpl            *evpl,
+    enum evpl_protocol_id   protocol_id,
+    struct evpl_endpoint   *local_endpoint,
+    struct evpl_endpoint   *remote_endpoint,
+    const char             *netns_name,
+    evpl_notify_callback_t  notify_callback,
+    evpl_segment_callback_t segment_callback,
+    void                   *private_data)
+{
+    struct evpl_netns_scope scope;
+    struct evpl_protocol   *protocol;
+    struct evpl_address    *local, *remote;
+    struct evpl_bind       *bind;
+    char                    path[EVPL_NETNS_PATH_MAX];
+    int                     rc;
+
+    if (!netns_name) {
+        return evpl_connect(evpl, protocol_id, local_endpoint, remote_endpoint,
+                            notify_callback, segment_callback, private_data);
+    }
+
+    /* Checked before anything else, and so before the namespace is entered. */
+    if (protocol_id != EVPL_STREAM_SOCKET_TCP) {
+        evpl_core_error("evpl_connect_ns: protocol %d cannot connect in a network namespace",
+                        protocol_id);
+        return NULL;
+    }
+
+    protocol = evpl_shared->protocol[protocol_id];
+
+    if (!protocol) {
+        return NULL;
+    }
+
+    rc = evpl_netns_path(path, sizeof(path), netns_name);
+
+    if (rc) {
+        evpl_core_error("evpl_connect_ns: bad network namespace name '%s': %s",
+                        netns_name, strerror(rc));
+        return NULL;
+    }
+
+    /* Resolve in the caller's namespace: a host name is looked up there, and
+     * the lookup does not run with the thread inside the other namespace. */
+    if (evpl_connect_resolve(protocol, local_endpoint, remote_endpoint,
+                             &local, &remote)) {
+        return NULL;
+    }
+
+    rc = evpl_netns_scope_enter(&scope, path);
+
+    if (rc) {
+        evpl_core_error("evpl_connect_ns: cannot enter network namespace %s: %s",
+                        path, strerror(rc));
+        if (local) {
+            evpl_address_release(local);
+        }
+        evpl_address_release(remote);
+        return NULL;
+    }
+
+    /* TCP creates its socket and starts the connect inside ->connect, so
+     * only that runs in the namespace; the scope ends before the loop runs
+     * again. */
+    bind = evpl_connect_start(evpl, protocol, local, remote,
+                              notify_callback, segment_callback, private_data);
+
+    evpl_netns_scope_leave(&scope);
+
+    return bind;
+} /* evpl_connect_ns */
 
 SYMBOL_EXPORT struct evpl_bind *
 evpl_bind(
@@ -242,6 +353,8 @@ evpl_bind_prepare(
     bind->protocol             = protocol;
     bind->local                = local;
     bind->remote               = remote;
+    bind->listen_id            = 0;
+    bind->label[0]             = '\0';
 
     memset(bind + 1, 0, EVPL_MAX_PRIVATE);
 

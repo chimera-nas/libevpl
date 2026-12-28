@@ -455,45 +455,52 @@ evpl_socket_tcp_listen(
 {
     struct evpl_socket *s = evpl_bind_private(listen_bind);
     char                addr_str[80];
-    int                 rc;
+    int                 rc, err;
     const int           yes = 1;
 
     s->fd = socket(listen_bind->local->addr->sa_family, SOCK_STREAM, 0);
 
     if (s->fd < 0) {
+        err = errno;
         evpl_socket_error("Failed to create tcp listen socket: %s",
-                          strerror(errno));
+                          strerror(err));
+        /* Callers that want the cause read errno after the -1. */
+        errno = err;
         return -1;
     }
 
     rc = setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(int));
 
     if (rc < 0) {
-        evpl_socket_error("Failed to set socket options: %s", strerror(errno));
+        err = errno;
+        evpl_socket_error("Failed to set socket options: %s", strerror(err));
         goto fail;
     }
 
     rc = bind(s->fd, listen_bind->local->addr, listen_bind->local->addrlen);
 
     if (rc < 0) {
+        err = errno;
         evpl_address_get_address(listen_bind->local, addr_str, sizeof(addr_str));
         evpl_socket_error("Failed to bind listen socket to %s: %s",
-                          addr_str, strerror(errno));
+                          addr_str, strerror(err));
         goto fail;
     }
 
     rc = fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL, 0) | O_NONBLOCK);
 
     if (rc < 0) {
-        evpl_socket_error("Failed to set socket flags: %s", strerror(errno));
+        err = errno;
+        evpl_socket_error("Failed to set socket flags: %s", strerror(err));
         goto fail;
     }
 
     rc = listen(s->fd, evpl_shared->config->max_pending);
 
     if (rc < 0) {
+        err = errno;
         evpl_socket_error("Failed to listen on listener fd: %s",
-                          strerror(errno));
+                          strerror(err));
         goto fail;
     }
 
@@ -509,6 +516,8 @@ evpl_socket_tcp_listen(
     close(s->fd);
 
     s->fd = -1;
+
+    errno = err;
 
     return -1;
 } /* evpl_socket_tcp_listen */
