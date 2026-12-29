@@ -33,20 +33,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
 #endif /* ifndef _GNU_SOURCE */
-#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <netinet/in.h>
-#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mount.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -54,6 +46,7 @@
 #include <linux/capability.h>
 
 #include "tests/test_common.h"
+#include "tests/test_netns.h"
 
 #define CHECK(c) do { if (!(c)) { \
                           fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #c); \
@@ -167,49 +160,6 @@ pump_for(
     }
 } /* pump_for */
 
-/*
- * Connect a plain blocking TCP socket to 127.0.0.1:port from the named
- * namespace (NULL: the test's own).  Returns the socket, or -errno.
- */
-static int
-raw_connect(
-    const char *ns,
-    int         port)
-{
-    struct sockaddr_in sin;
-    char               path[PATH_MAX];
-    int                orig = -1, fd, s, err;
-
-    if (ns) {
-        orig = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
-        CHECK(orig >= 0);
-        snprintf(path, sizeof(path), "/run/netns/%s", ns);
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        CHECK(fd >= 0);
-        CHECK(setns(fd, CLONE_NEWNET) == 0);
-        close(fd);
-    }
-
-    s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    CHECK(s >= 0);
-
-    if (ns) {
-        CHECK(setns(orig, CLONE_NEWNET) == 0);
-        close(orig);
-    }
-
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family      = AF_INET;
-    sin.sin_port        = htons(port);
-    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (connect(s, (struct sockaddr *) &sin, sizeof(sin)) != 0) {
-        err = errno;
-        close(s);
-        return -err;
-    }
-    return s;
-} /* raw_connect */
 
 static int
 count_fds(void)
@@ -228,55 +178,6 @@ count_fds(void)
     return n;
 } /* count_fds */
 
-/*
- * Give the process its own network namespace, with lo up, and its own mount
- * namespace with a private tmpfs on /run, so that /run/netns and every
- * namespace bind-mounted there go away when the process exits, whatever the
- * cause.  Must run before any thread exists: unshare() moves only the
- * calling thread, and a thread that already exists would stay in the old
- * namespaces, so the test checks it is still single-threaded.  Returns 0,
- * 77 when the kernel refuses (EPERM), or 1.
- */
-static int
-private_run(void)
-{
-    DIR           *d = opendir("/proc/self/task");
-    struct dirent *e;
-    int            threads = 0;
-
-    if (!d) {
-        fprintf(stderr, "opendir /proc/self/task: %s\n", strerror(errno));
-        return 1;
-    }
-    while ((e = readdir(d))) {
-        if (e->d_name[0] != '.') {
-            threads++;
-        }
-    }
-    closedir(d);
-    if (threads != 1) {
-        fprintf(stderr, "private_run: %d threads before unshare, want 1\n", threads);
-        return 1;
-    }
-
-    if (unshare(CLONE_NEWNS | CLONE_NEWNET) != 0) {
-        int err = errno;
-
-        fprintf(stderr, "unshare(CLONE_NEWNS | CLONE_NEWNET): %s\n", strerror(err));
-        return err == EPERM ? 77 : 1;
-    }
-    if (system("ip link set lo up") != 0) {
-        fprintf(stderr, "ip link set lo up failed\n");
-        return 1;
-    }
-    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
-        mount("none", "/run", "tmpfs", 0, "mode=0755") != 0 ||
-        mkdir("/run/netns", 0755) != 0) {
-        fprintf(stderr, "private /run: %s\n", strerror(errno));
-        return 1;
-    }
-    return 0;
-} /* private_run */
 
 /* Poll the loop until the descriptor count equals want, or two seconds pass;
  * want < 0 waits until the count holds still for 100 ms.  Returns the last
@@ -305,14 +206,6 @@ settle_fds(
     return n;
 } /* settle_fds */
 
-static int
-make_netns(const char *name)
-{
-    char cmd[256];
-
-    snprintf(cmd, sizeof(cmd), "ip netns add %s && ip -n %s link set lo up", name, name);
-    return system(cmd);
-} /* make_netns */
 
 /*
  * In a child with CAP_SYS_ADMIN dropped from its effective set, a listen in
@@ -388,21 +281,8 @@ main(void)
     uint64_t              id_a = 0, id_b = 0, id_x = 0;
     int                   s, s_b, fds_before, fds_after, rc;
 
-    if (geteuid() != 0) {
-        fprintf(stderr, "skipped: needs root to create network namespaces\n");
-        return 77;
-    }
-
-    if (system("ip -V >/dev/null 2>&1") != 0) {
-        fprintf(stderr, "skipped: the ip tool is missing\n");
-        return 77;
-    }
-
-    rc = private_run();
+    rc = test_netns_isolate();
     if (rc) {
-        if (rc == 77) {
-            fprintf(stderr, "skipped: cannot create a mount namespace\n");
-        }
         return rc;
     }
 
@@ -410,7 +290,7 @@ main(void)
     snprintf(ns_b, sizeof(ns_b), "evplnsl-b-%d", getpid());
 
     /* Root with a private /run: failing here is a failure, not a skip. */
-    if (make_netns(ns_a) != 0 || make_netns(ns_b) != 0) {
+    if (test_netns_add(ns_a) != 0 || test_netns_add(ns_b) != 0) {
         fprintf(stderr, "ip netns add failed\n");
         return 1;
     }
@@ -462,8 +342,8 @@ main(void)
     /* Listen in A with a label; then in B on the same port. */
     CHECK(evpl_listen_ns(listener, EVPL_STREAM_SOCKET_TCP, ep_a, ns_a, "label-a", &id_a) == 0);
     CHECK(id_a != 0);
-    CHECK(raw_connect(ns_b, PORT_A) == -ECONNREFUSED);
-    CHECK(raw_connect(NULL, PORT_A) == -ECONNREFUSED);
+    CHECK(test_netns_connect(ns_b, PORT_A) == -ECONNREFUSED);
+    CHECK(test_netns_connect(NULL, PORT_A) == -ECONNREFUSED);
 
     /* The namespace is entered but the listen itself fails: the cause comes
      * back as an errno and the id is not written. */
@@ -483,15 +363,15 @@ main(void)
 
     /* PORT_A is reachable from A and B, each through its own listener, and
      * not from here. */
-    CHECK(raw_connect(NULL, PORT_A) == -ECONNREFUSED);
+    CHECK(test_netns_connect(NULL, PORT_A) == -ECONNREFUSED);
 
-    s = raw_connect(ns_a, PORT_A);
+    s = test_netns_connect(ns_a, PORT_A);
     CHECK(s >= 0);
     CHECK(pump_until(evpl, &num_accepted, 1));
     CHECK(strcmp(accepted[0].label, "label-a") == 0);
     CHECK(accepted[0].listen_id == id_a);
 
-    s_b = raw_connect(ns_b, PORT_A);
+    s_b = test_netns_connect(ns_b, PORT_A);
     CHECK(s_b >= 0);
     CHECK(pump_until(evpl, &num_accepted, 2));
     CHECK(strcmp(accepted[1].label, "label-b") == 0);
@@ -499,10 +379,10 @@ main(void)
     close(s_b);
 
     /* PORT_HOST is reachable from here only; its connections carry nothing. */
-    CHECK(raw_connect(ns_a, PORT_HOST) == -ECONNREFUSED);
-    CHECK(raw_connect(ns_b, PORT_HOST) == -ECONNREFUSED);
+    CHECK(test_netns_connect(ns_a, PORT_HOST) == -ECONNREFUSED);
+    CHECK(test_netns_connect(ns_b, PORT_HOST) == -ECONNREFUSED);
     {
-        int h = raw_connect(NULL, PORT_HOST);
+        int h = test_netns_connect(NULL, PORT_HOST);
 
         CHECK(h >= 0);
         CHECK(pump_until(evpl, &num_accepted, 3));
@@ -539,8 +419,8 @@ main(void)
         CHECK(evpl_listen_ns(listener, EVPL_STREAM_SOCKET_TCP, ep_own, NULL, "label-own",
                              &id_own) == 0);
         CHECK(id_own != 0 && id_own != id_a && id_own != id_b);
-        CHECK(raw_connect(ns_a, PORT_OWN) == -ECONNREFUSED);
-        h = raw_connect(NULL, PORT_OWN);
+        CHECK(test_netns_connect(ns_a, PORT_OWN) == -ECONNREFUSED);
+        h = test_netns_connect(NULL, PORT_OWN);
         CHECK(h >= 0);
         CHECK(pump_until(evpl, &num_accepted, n + 1));
         CHECK(strcmp(accepted[n].label, "label-own") == 0);
@@ -548,7 +428,7 @@ main(void)
         close(h);
         CHECK(pump_until(evpl, &accepted[n].disconnected, 1));
         CHECK(evpl_unlisten(listener, id_own) == 0);
-        CHECK(raw_connect(NULL, PORT_OWN) == -ECONNREFUSED);
+        CHECK(test_netns_connect(NULL, PORT_OWN) == -ECONNREFUSED);
         CHECK(evpl_unlisten(listener, id_own) == ENOENT);
         evpl_endpoint_close(ep_own);
     }
@@ -556,7 +436,7 @@ main(void)
     /* Unlisten A: the listening socket is closed by the time the call
      * returns, and the connection it accepted stays. */
     CHECK(evpl_unlisten(listener, id_a) == 0);
-    CHECK(raw_connect(ns_a, PORT_A) == -ECONNREFUSED);
+    CHECK(test_netns_connect(ns_a, PORT_A) == -ECONNREFUSED);
     CHECK(evpl_unlisten(listener, id_a) == ENOENT);
     CHECK(evpl_unlisten(listener, 0) == ENOENT);
     pump_for(evpl, 100);
@@ -568,7 +448,7 @@ main(void)
     {
         int n = num_accepted;
 
-        s_b = raw_connect(ns_b, PORT_A);
+        s_b = test_netns_connect(ns_b, PORT_A);
         CHECK(s_b >= 0);
         CHECK(pump_until(evpl, &num_accepted, n + 1));
         CHECK(accepted[n].listen_id == id_b);

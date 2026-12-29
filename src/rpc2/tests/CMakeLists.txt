@@ -202,6 +202,22 @@ endif()
 unit_test(rpc2 queue_depth_names queue_depth_names.c)
 target_link_libraries(rpc2_queue_depth_names evpl_rpc2)
 unit_test_rpc2(server_read_disconnect rdma_ddp.x server_read_disconnect.c)
+unit_test_rpc2(close_listen_read rdma_ddp.x rpc2_close_listen_read.c)
+
+# An rpc2 server listening inside named network namespaces under /run/netns,
+# with a label on each listen, and a client connecting inside one.  Like
+# src/core/tests/netns_listen.c the test puts itself in a network and a mount
+# namespace of its own before it binds anything, so it is registered without
+# the netns wrapper and needs no port lock.  Creating namespaces needs root;
+# the test exits 77 when it cannot, which ctest reports as skipped.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    unit_test_rpc2(rpc2_netns rpc2_netns.x rpc2_netns.c)
+    add_test(NAME libevpl/rpc2/rpc2_netns COMMAND $<TARGET_FILE:evpl_rpc2_rpc2_netns>)
+    set_tests_properties(libevpl/rpc2/rpc2_netns PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60
+        ENVIRONMENT "TEST_FILE=${CMAKE_CURRENT_SOURCE_DIR}/rpc2_netns.c")
+endif()
 
 # Client-side RPCSEC_GSS.  Needs a real mechanism -- the whole point is that
 # the initiator and the acceptor are not the same few lines of test code -- so
@@ -372,6 +388,10 @@ endif()
 unit_test_rpc2_instance_named(hello_world DATAGRAM_INPROC)
 unit_test_rpc2_instance_named(builtin_bool DATAGRAM_INPROC)
 unit_test_rpc2_instance_named(rdma_ddp DATAGRAM_INPROC)
+# A call still reading its RDMA chunk when its listen is closed is freed, not
+# dispatched.  INPROC completes the read from a flush armed before the close,
+# with status 0, which TCP-emulated RDMA never does once a close is pending.
+unit_test_rpc2_instance_named(close_listen_read DATAGRAM_INPROC)
 
 unit_test_rpc2_instance_named(hello_world STREAM_INPROC)
 unit_test_rpc2_instance_named(client_xid STREAM_INPROC)

@@ -162,7 +162,7 @@ struct evpl_rpc2_conn {
      * EVPL_RPC2_CONN_CLOSING, and is freed when the last of them ends.  Their
      * replies are not sent. */
     int                              server_requests;
-    enum evpl_rpc2_conn_state state;
+    enum evpl_rpc2_conn_state        state;
 
     /* TCP record-mark reassembly accumulator (unused for RDMA).
      * Holds clones of payload iovecs from prior L=0 fragments. */
@@ -184,6 +184,26 @@ struct evpl_rpc2_conn {
      * when it ends.  Touched only on the owner thread.  Consumers that want a
      * count read `inflight`. */
     struct evpl_rpc2_request        *request_list;
+
+    /* The label and listen id of the evpl_rpc2_server_listen that accepted
+     * this connection, copied from its bind at accept; "" and 0 for any other
+     * connection.  Never changed afterwards, so they stay valid while the
+     * connection is CLOSING, when the bind is gone.  Read them through
+     * evpl_rpc2_conn_get_label and evpl_rpc2_conn_get_listen_id. */
+    char                             label[EVPL_LABEL_MAX];
+    uint64_t                         listen_id;
+
+    /* Set by evpl_rpc2_thread_close_listen on the owner thread: the
+     * connection is closing, and a call that arrives on it is dropped
+     * without being dispatched or answered. */
+    int                              listen_closed;
+
+    /* The peer's socket address, copied from the bind at accept like the
+     * label, so it stays valid while the connection is CLOSING; peer_len is
+     * 0 when unknown and for a connection this side opened.  Read it through
+     * evpl_rpc2_conn_get_peer. */
+    struct sockaddr_storage          peer;
+    int                              peer_len;
 };
 
 typedef void (*evpl_rpc2_notify_callback_t)(
@@ -203,9 +223,11 @@ typedef void (*evpl_rpc2_notify_callback_t)(
  * evpl_rpc2_visit_connections, evpl_rpc2_server_connection_count,
  * evpl_rpc2_gss_client_create, evpl_rpc2_gss_client_destroy,
  * evpl_rpc2_discard_request and a reply sent through the program's reply
- * dispatch must all be called on the owner thread.
+ * dispatch must all be called on the owner thread, and so must
+ * evpl_rpc2_thread_close_listen.
  * A call from another thread aborts the process in every build, and the
- * message names the API.  evpl_rpc2_client_connect, evpl_rpc2_server_attach,
+ * message names the API.  evpl_rpc2_client_connect,
+ * evpl_rpc2_client_connect_ns, evpl_rpc2_server_attach,
  * evpl_rpc2_server_detach and evpl_rpc2_thread_destroy are owner-thread-only
  * as well, but are not checked.  The two address getters are owner-thread-only
  * and valid only while the connection is OPEN: they read the connection's bind,
@@ -291,6 +313,66 @@ evpl_rpc2_server_start(
     int                      protocol,
     struct evpl_endpoint    *endpoint);
 
+/*
+ * Begin serving on endpoint inside a named network namespace, with a label:
+ * evpl_listen_ns() on the server's listener (see evpl_bind.h for the rules).
+ *
+ * netns names a namespace under /run/netns, as `ip netns` creates it; NULL
+ * listens in the namespace of the server's listener thread.  Only
+ * EVPL_STREAM_SOCKET_TCP takes a namespace.  label, NULL or shorter than
+ * EVPL_LABEL_MAX, and the listen id are copied onto every connection this
+ * listen accepts (evpl_rpc2_conn_get_label, evpl_rpc2_conn_get_listen_id).
+ *
+ * Accepted connections are spread over the rpc2 threads the server is
+ * attached to as for evpl_rpc2_server_start: one listening socket on the
+ * listener thread hands them to the attached threads in turn.
+ *
+ * Blocks until the listener thread has opened the socket.  Returns 0 and sets
+ * *listen_id to an id unique in the process, never 0; or returns an errno
+ * value from evpl_listen_ns() and leaves *listen_id alone, for example
+ * EINVAL, ENOTSUP, ENOENT (no such namespace), EPERM, EADDRINUSE,
+ * EWOULDBLOCK (an SPDK thread); ECANCELED after evpl_rpc2_server_stop.
+ *
+ * Any thread that is not an SPDK thread may call it, an rpc2 thread of this
+ * server included (its loop stalls for the call): the listener thread is
+ * private to the server and runs no application code.  It must not run
+ * concurrently with evpl_rpc2_server_stop or evpl_rpc2_server_destroy on the
+ * same server; the application serialises them.
+ */
+EVPL_RPC2_API int
+evpl_rpc2_server_listen(
+    struct evpl_rpc2_server *server,
+    int                      protocol,
+    struct evpl_endpoint    *endpoint,
+    const char              *netns,
+    const char              *label,
+    uint64_t                *listen_id);
+
+/*
+ * Close the listening socket of one evpl_rpc2_server_listen: evpl_unlisten()
+ * on the server's listener.  The connections it accepted stay open; close
+ * them with evpl_rpc2_thread_close_listen on each thread the server is
+ * attached to.
+ *
+ * Blocks until the listener thread has closed the socket, so the address can
+ * be listened on again when this returns.  The listener thread is private to
+ * the server and runs no application code, so any thread may call this, an
+ * rpc2 thread of the server included (its loop stalls for the call), except
+ * an SPDK thread, which gets EWOULDBLOCK.
+ *
+ * Returns 0; ENOENT when the server has no listen with that id (0 never is
+ * one); ECANCELED when the listener is being destroyed or after
+ * evpl_rpc2_server_stop; EWOULDBLOCK on an SPDK thread.
+ *
+ * It must not run concurrently with evpl_rpc2_server_stop or
+ * evpl_rpc2_server_destroy on the same server; the application serialises
+ * them.
+ */
+EVPL_RPC2_API int
+evpl_rpc2_server_unlisten(
+    struct evpl_rpc2_server *server,
+    uint64_t                 listen_id);
+
 EVPL_RPC2_API void
 evpl_rpc2_server_attach(
     struct evpl_rpc2_thread *thread,
@@ -321,6 +403,27 @@ evpl_rpc2_client_connect(
     void                      *server_private_data);
 
 /*
+ * evpl_rpc2_client_connect with the socket created inside a named network
+ * namespace: evpl_connect_ns() (see evpl_bind.h).  netns NULL is exactly
+ * evpl_rpc2_client_connect.  The endpoint is resolved in the caller's own
+ * namespace.  Only EVPL_STREAM_SOCKET_TCP connects in a namespace.
+ *
+ * Returns the connection, or NULL, with nothing allocated, for a protocol
+ * other than EVPL_STREAM_SOCKET_TCP with a netns, a refused name, a namespace
+ * that cannot be entered (missing, or no CAP_SYS_ADMIN), or an endpoint
+ * evpl_rpc2_client_connect would refuse.  Call it on the owner thread.
+ */
+EVPL_RPC2_API struct evpl_rpc2_conn *
+evpl_rpc2_client_connect_ns(
+    struct evpl_rpc2_thread   *thread,
+    int                        protocol,
+    struct evpl_endpoint      *endpoint,
+    const char                *netns,
+    struct evpl_rpc2_program **server_programs,
+    int                        num_server_programs,
+    void                      *server_private_data);
+
+/*
  * Close a connection from the owner thread. Calling it on a connection
  * that is already CLOSING does nothing: the transport has gone and the
  * DISCONNECTED notification has already been delivered.
@@ -346,6 +449,33 @@ evpl_rpc2_conn_get_remote_address(
     struct evpl_rpc2_conn *conn,
     char                  *str,
     int                    len);
+
+/*
+ * The label and listen id of the evpl_rpc2_server_listen that accepted conn;
+ * "" and 0 for a connection accepted through evpl_rpc2_server_start and for
+ * one this side opened.  They are fixed at accept, so unlike the address
+ * getters they stay valid while the connection is CLOSING, for a request
+ * that ends after the disconnect.
+ */
+EVPL_RPC2_API const char *
+evpl_rpc2_conn_get_label(
+    const struct evpl_rpc2_conn *conn);
+
+EVPL_RPC2_API uint64_t
+evpl_rpc2_conn_get_listen_id(
+    const struct evpl_rpc2_conn *conn);
+
+/*
+ * Copy the peer's socket address of a connection a server accepted into *ss
+ * and its length into *len; *len is 0 when it is unknown and for a
+ * connection this side opened.  Fixed at accept like the label, so it stays
+ * valid while the connection is CLOSING.
+ */
+EVPL_RPC2_API void
+evpl_rpc2_conn_get_peer(
+    const struct evpl_rpc2_conn *conn,
+    struct sockaddr_storage     *ss,
+    int                         *len);
 
 EVPL_RPC2_API void
 evpl_rpc2_conn_set_private_data(
@@ -423,6 +553,44 @@ EVPL_RPC2_API unsigned int
 evpl_rpc2_server_connection_count(
     struct evpl_rpc2_thread *thread,
     struct evpl_rpc2_server *server);
+
+/*
+ * Close every open connection on this thread that the evpl_rpc2_server_listen
+ * with listen_id accepted, and return how many.  A connection an earlier call
+ * already closed is neither closed nor counted again.  Connections of other
+ * listens, of evpl_rpc2_server_start and outbound ones are left alone.  A
+ * connection of that listen is closed also when the server has been detached
+ * from the thread.  From then on the thread also closes, at accept, any
+ * connection of that listen that reaches it later: one the listener accepted
+ * before its socket closed that was still on its way to this thread.  The
+ * thread keeps the id, 8 bytes, until it is destroyed.
+ *
+ * After evpl_rpc2_thread_close_listen returns on a thread, no new call from a
+ * connection of that listen is dispatched on that thread and no ACCEPTED is
+ * delivered for it; each closed connection still reports its DISCONNECTED
+ * when the loop runs; requests that were already dispatched keep running and
+ * end later, their replies dropped, and the connection's label and listen id
+ * stay readable until they end.  An application that retires state for a
+ * listen must wait for every DISCONNECTED of that listen and for its running
+ * requests to end.
+ *
+ * A call that arrives on a closed connection is dropped without an answer,
+ * and one still reading its RDMA chunk is freed, not dispatched, when the
+ * read ends.  Replies to calls this side made on it may still be taken until
+ * the disconnect, depending on the transport, as on any connection whose
+ * close is pending; a call without a reply by then ends with
+ * EVPL_RPC2_REPLY_CONN_LOST.  Run this call and
+ * evpl_rpc2_server_unlisten, in either order, the former on every thread the
+ * server is attached to, to end a listen.
+ *
+ * listen_id 0 names no listen: closes nothing, records nothing, returns 0.
+ * Call it on the owner thread of `thread`; any other thread aborts the
+ * process.
+ */
+EVPL_RPC2_API unsigned int
+evpl_rpc2_thread_close_listen(
+    struct evpl_rpc2_thread *thread,
+    uint64_t                 listen_id);
 
 /* An opaque value the application can attach to a connection and read back
  * during inspection, for example to identify the client the connection
