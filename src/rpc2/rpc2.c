@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include <complex.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -271,6 +272,14 @@ struct evpl_rpc2_thread {
     /* RPCSEC_GSS acceptor provider (NULL == RPCSEC_GSS disabled). */
     const struct evpl_rpc2_gss_provider *gss_provider;
     void                                *gss_provider_arg;
+
+    /* Listen ids passed to evpl_rpc2_thread_close_listen.  A connection of
+    * one of these listens that reaches this thread later is closed at
+    * accept.  Listen ids are never reused, so an entry is never removed; the
+    * array is freed with the thread.  Touched only on the owner thread. */
+    uint64_t                            *closed_listens;
+    unsigned int                         num_closed_listens;
+    unsigned int                         max_closed_listens;
 };
 
 static inline int
@@ -4069,6 +4078,18 @@ evpl_rpc2_read_segment_callback(
         return;
     }
 
+    if (request->pending_reads == 0 && unlikely(request->conn->listen_closed)) {
+        /* evpl_rpc2_thread_close_listen closed the connection while this
+         * call read its chunk: free it unanswered instead of dispatching it,
+         * as evpl_rpc2_recv_msg drops a call that arrives after the close.
+         * The free releases the chunk, the message and with it ctx and the
+         * call's iovecs, and the request's hold on the connection. */
+        evpl_rpc2_debug("rpc2 dropped call xid %u after its chunk was read: "
+                        "its listen was closed", request->xid);
+        evpl_rpc2_request_free(request->thread, request);
+        return;
+    }
+
     if (request->pending_reads == 0) {
         /* authsys is stored right after the ctx in msg->dbuf */
         authsys = (ctx->flavor == AUTH_SYS) ? (const struct authsys_parms *) (ctx + 1) : NULL;
@@ -4548,7 +4569,8 @@ evpl_rpc2_recv_msg(
             evpl_free(iovec);
         }
 
-        if (can_deny) {
+        /* A connection whose listen was closed answers no call. */
+        if (can_deny && !rpc2_conn->listen_closed) {
             evpl_rpc2_debug("rpc2 call xid %u has an undecodable header; "
                             "rejecting with AUTH_BADCRED", deny_xid);
 
@@ -4612,6 +4634,25 @@ evpl_rpc2_recv_msg(
 
     switch (rpc_msg.body.mtype) {
         case CALL:
+            /* evpl_rpc2_thread_close_listen has closed this connection.  The
+             * loop runs ready reads before the deferred close, so a call that
+             * was already in the socket would otherwise still reach the
+             * application.  Drop it, unanswered.  Replies to calls this side
+             * made are still taken below, as on any connection whose close is
+             * pending; a call that gets none ends with
+             * EVPL_RPC2_REPLY_CONN_LOST at the disconnect.  A call still
+             * reading its RDMA chunk when the listen is closed is freed, not
+             * dispatched, when the read ends (evpl_rpc2_read_segment_callback).
+             * A wrong-version RPC-over-RDMA header on such a connection still
+             * gets its transport-level ERR_VERS above, which never reaches
+             * the application. */
+            if (unlikely(rpc2_conn->listen_closed)) {
+                evpl_rpc2_debug("rpc2 dropped call xid %u: its listen was closed",
+                                rpc_msg.xid);
+                evpl_rpc2_msg_free(thread, msg);
+                return;
+            }
+
             /* Allocate request and attach msg */
             request      = evpl_rpc2_request_alloc(thread);
             request->msg = msg;
@@ -5076,6 +5117,37 @@ evpl_rpc2_event(
 
 } /* evpl_rpc2_event */
 
+static int
+evpl_rpc2_listen_closed(
+    const struct evpl_rpc2_thread *thread,
+    uint64_t                       listen_id)
+{
+    for (unsigned int i = 0; i < thread->num_closed_listens; i++) {
+        if (thread->closed_listens[i] == listen_id) {
+            return 1;
+        }
+    }
+    return 0;
+} /* evpl_rpc2_listen_closed */
+
+/* Notifications of a bind refused at accept: nothing is kept, so only the
+ * buffers of a message that arrives before the close are given back. */
+static void
+evpl_rpc2_refused_event(
+    struct evpl        *evpl,
+    struct evpl_bind   *bind,
+    struct evpl_notify *notify,
+    void               *private_data)
+{
+    (void) bind; (void) private_data;
+
+    if (notify->notify_type == EVPL_NOTIFY_RECV_MSG) {
+        for (int i = 0; i < notify->recv_msg.niov; i++) {
+            evpl_iovec_release(evpl, &notify->recv_msg.iovec[i]);
+        }
+    }
+} /* evpl_rpc2_refused_event */
+
 static void
 evpl_rpc2_accept(
     struct evpl             *evpl,
@@ -5088,12 +5160,34 @@ evpl_rpc2_accept(
     struct evpl_rpc2_server_binding *server_binding = private_data;
     struct evpl_rpc2_conn           *rpc2_conn;
     struct evpl_rpc2_notify          rpc2_notify;
+    uint64_t                         listen_id = evpl_bind_get_listen_id(bind);
+
+    /* A connection of a listen this thread has closed with
+     * evpl_rpc2_thread_close_listen arrived after the close: it was accepted
+     * before the listening socket went away and queued to this thread.  Close
+     * it without telling the application.  The close is deferred, so it
+     * happens after the transport has attached the bind.  Tested on socket
+     * TCP and DATAGRAM_TCP_RDMA (tests/rpc2_netns.c); TLS, whose attach builds
+     * its wire bind the same way as TCP_RDMA, was checked by reading only, and
+     * the other transports are untested. */
+    if (listen_id && evpl_rpc2_listen_closed(server_binding->thread, listen_id)) {
+        *notify_callback   = evpl_rpc2_refused_event;
+        *segment_callback  = NULL;
+        *conn_private_data = NULL;
+        evpl_close(evpl, bind);
+        return;
+    }
 
     rpc2_conn                 = evpl_zalloc(sizeof(*rpc2_conn));
     rpc2_conn->server_binding = server_binding;
     rpc2_conn->thread         = server_binding->thread;
     rpc2_conn->bind           = bind;
     rpc2_conn->protocol       = evpl_bind_get_protocol(bind);
+    /* Copied, not read through the bind: a CLOSING connection outlives its
+     * bind, which may by then belong to another connection. */
+    rpc2_conn->listen_id = listen_id;
+    snprintf(rpc2_conn->label, sizeof(rpc2_conn->label), "%s", evpl_bind_get_label(bind));
+    evpl_bind_get_remote_sockaddr(bind, &rpc2_conn->peer, &rpc2_conn->peer_len);
     /* RPC-over-RDMA requires message boundaries. A stream may expose RMA
      * operations too, but RPC on that stream still uses record marking. */
     rpc2_conn->rdma = evpl_bind_is_rdma(bind) &&
@@ -5438,6 +5532,10 @@ evpl_rpc2_thread_destroy(
         xdr_dbuf_free(thread->client_dbuf);
     }
 
+    if (thread->closed_listens) {
+        evpl_free(thread->closed_listens);
+    }
+
     for (role = 0; role < EVPL_RPC2_NUM_ROLES; ++role) {
         if (thread->m_inflight[role]) {
             prometheus_gauge_series_destroy_instance(
@@ -5517,6 +5615,35 @@ evpl_rpc2_server_start(
         protocol,
         endpoint);
 } /* evpl_rpc2_start */
+
+SYMBOL_EXPORT int
+evpl_rpc2_server_listen(
+    struct evpl_rpc2_server *server,
+    int                      protocol,
+    struct evpl_endpoint    *endpoint,
+    const char              *netns,
+    const char              *label,
+    uint64_t                *listen_id)
+{
+    /* evpl_rpc2_server_stop has destroyed the listener. */
+    if (!server->listener) {
+        return ECANCELED;
+    }
+
+    return evpl_listen_ns(server->listener, protocol, endpoint, netns, label, listen_id);
+} /* evpl_rpc2_server_listen */
+
+SYMBOL_EXPORT int
+evpl_rpc2_server_unlisten(
+    struct evpl_rpc2_server *server,
+    uint64_t                 listen_id)
+{
+    if (!server->listener) {
+        return ECANCELED;
+    }
+
+    return evpl_unlisten(server->listener, listen_id);
+} /* evpl_rpc2_server_unlisten */
 
 SYMBOL_EXPORT void
 evpl_rpc2_server_attach(
@@ -5665,6 +5792,21 @@ evpl_rpc2_client_connect(
     int                        num_server_programs,
     void                      *server_private_data)
 {
+    return evpl_rpc2_client_connect_ns(thread, protocol, endpoint, NULL,
+                                       server_programs, num_server_programs,
+                                       server_private_data);
+} /* evpl_rpc2_client_connect */
+
+SYMBOL_EXPORT struct evpl_rpc2_conn *
+evpl_rpc2_client_connect_ns(
+    struct evpl_rpc2_thread   *thread,
+    int                        protocol,
+    struct evpl_endpoint      *endpoint,
+    const char                *netns,
+    struct evpl_rpc2_program **server_programs,
+    int                        num_server_programs,
+    void                      *server_private_data)
+{
     struct evpl_rpc2_conn *conn;
     int                    i;
 
@@ -5689,11 +5831,13 @@ evpl_rpc2_client_connect(
 
     DL_APPEND(thread->conns, conn);
 
-    conn->bind = evpl_connect(
+    /* A NULL netns is exactly evpl_connect. */
+    conn->bind = evpl_connect_ns(
         thread->evpl,
         protocol,
         NULL,  /* local_endpoint - let system choose */
         endpoint,  /* remote_endpoint */
+        netns,
         evpl_rpc2_event,
         rpc2_segment_callback,
         conn);
@@ -5708,7 +5852,7 @@ evpl_rpc2_client_connect(
         !evpl_protocol_is_stream(protocol);
 
     return conn;
-} /* evpl_rpc2_client_connect */
+} /* evpl_rpc2_client_connect_ns */
 
 SYMBOL_EXPORT void
 evpl_rpc2_client_disconnect(
@@ -6305,6 +6449,30 @@ evpl_rpc2_conn_get_remote_address(
     evpl_bind_get_remote_address(conn->bind, str, len);
 } /* evpl_rpc2_conn_get_remote_address */
 
+SYMBOL_EXPORT const char *
+evpl_rpc2_conn_get_label(const struct evpl_rpc2_conn *conn)
+{
+    return conn->label;
+} /* evpl_rpc2_conn_get_label */
+
+SYMBOL_EXPORT uint64_t
+evpl_rpc2_conn_get_listen_id(const struct evpl_rpc2_conn *conn)
+{
+    return conn->listen_id;
+} /* evpl_rpc2_conn_get_listen_id */
+
+SYMBOL_EXPORT void
+evpl_rpc2_conn_get_peer(
+    const struct evpl_rpc2_conn *conn,
+    struct sockaddr_storage     *ss,
+    int                         *len)
+{
+    *len = conn->peer_len;
+    if (conn->peer_len) {
+        memcpy(ss, &conn->peer, conn->peer_len);
+    }
+} /* evpl_rpc2_conn_get_peer */
+
 SYMBOL_EXPORT void
 evpl_rpc2_conn_set_private_data(
     struct evpl_rpc2_conn *conn,
@@ -6433,6 +6601,48 @@ evpl_rpc2_server_connection_count(
 
     return count;
 } /* evpl_rpc2_server_connection_count */
+
+SYMBOL_EXPORT unsigned int
+evpl_rpc2_thread_close_listen(
+    struct evpl_rpc2_thread *thread,
+    uint64_t                 listen_id)
+{
+    struct evpl_rpc2_conn *conn, *tmp;
+    unsigned int           count = 0;
+
+    evpl_rpc2_assert_owner(thread, NULL, "evpl_rpc2_thread_close_listen");
+
+    /* 0 is the listen id of every connection not accepted through
+     * evpl_rpc2_server_listen, outbound ones included. */
+    if (!listen_id) {
+        return 0;
+    }
+
+    if (!evpl_rpc2_listen_closed(thread, listen_id)) {
+        if (thread->num_closed_listens == thread->max_closed_listens) {
+            thread->max_closed_listens = thread->max_closed_listens ?
+                thread->max_closed_listens * 2 : 4;
+            thread->closed_listens = evpl_realloc(thread->closed_listens,
+                                                  thread->max_closed_listens *
+                                                  sizeof(*thread->closed_listens));
+        }
+        thread->closed_listens[thread->num_closed_listens++] = listen_id;
+    }
+
+    /* `conns` holds only OPEN connections: one leaves it in its DISCONNECTED
+     * notification.  evpl_close only marks the bind and defers the close, so
+     * no connection leaves the list, and none is freed, during this walk. */
+    DL_FOREACH_SAFE(thread->conns, conn, tmp)
+    {
+        if (conn->listen_id == listen_id && !conn->listen_closed) {
+            conn->listen_closed = 1;
+            evpl_close(thread->evpl, conn->bind);
+            count++;
+        }
+    }
+
+    return count;
+} /* evpl_rpc2_thread_close_listen */
 
 SYMBOL_EXPORT uint64_t
 evpl_rpc2_conn_get_application_tag(struct evpl_rpc2_conn *conn)

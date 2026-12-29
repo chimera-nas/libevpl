@@ -4,6 +4,7 @@
 
 #pragma once
 #include "evpl/evpl_export.h"
+#include "evpl/evpl_platform.h"
 
 #ifndef EVPL_INCLUDED
 #error "Do not include evpl_bind.h directly, include evpl/evpl.h instead"
@@ -208,6 +209,15 @@ evpl_bind_get_label(
 EVPL_API uint64_t
 evpl_bind_get_listen_id(
     const struct evpl_bind *bind);
+
+/* Copy the peer's socket address of bind into *ss and its length into *len;
+ * *len is 0 when the bind has no peer address that fits.  Read it while the
+ * bind is open, as for evpl_bind_get_remote_address(). */
+EVPL_API void
+evpl_bind_get_remote_sockaddr(
+    const struct evpl_bind  *bind,
+    struct sockaddr_storage *ss,
+    int                     *len);
 
 EVPL_API struct evpl_bind *
 evpl_bind(

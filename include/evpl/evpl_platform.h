@@ -135,6 +135,7 @@ evpl_native_thread_join(
 } // evpl_native_thread_join
 #else // ifdef _WIN32
 #include <pthread.h>
+#include <sys/socket.h>
 typedef pthread_mutex_t evpl_mutex_t;
 typedef pthread_cond_t evpl_cond_t;
 typedef pthread_once_t evpl_once_t;

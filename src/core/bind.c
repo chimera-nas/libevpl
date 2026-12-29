@@ -550,6 +550,22 @@ evpl_bind_get_remote_address(
     evpl_address_get_address(bind->remote, str, len);
 } /* evpl_bind_get_remote_address */
 
+SYMBOL_EXPORT void
+evpl_bind_get_remote_sockaddr(
+    const struct evpl_bind  *bind,
+    struct sockaddr_storage *ss,
+    int                     *len)
+{
+    const struct evpl_address *a = bind->remote;
+
+    *len = 0;
+    if (!a || !a->addr || a->addrlen == 0 || a->addrlen > sizeof(*ss)) {
+        return;
+    }
+    memcpy(ss, a->addr, a->addrlen);
+    *len = (int) a->addrlen;
+} /* evpl_bind_get_remote_sockaddr */
+
 SYMBOL_EXPORT enum evpl_protocol_id
 evpl_bind_get_protocol(struct evpl_bind *bind)
 {
