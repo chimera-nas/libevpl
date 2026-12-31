@@ -18,6 +18,7 @@ set(CORE_SRC
     doorbell.c
     fd_event.c
     listen.c
+    placement.c
     netns.c
     timer.c
     deferral.c

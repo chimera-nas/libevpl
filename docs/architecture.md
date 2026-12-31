@@ -197,7 +197,7 @@ This model provides several advantages:
 
 **Control Over Placement**: In principle, applications can choose which threads attach to which listeners, enabling NUMA-aware designs where threads on a particular NUMA node accept connections that will access memory on that node.
 
-**Load Balancing**: libevpl can distribute connections across threads based on current load (currently round-robin, with more sophisticated algorithms planned).
+**Load Balancing**: A listener distributes the connections it accepts across the attached threads: round-robin by default, or evenly for each client with the `client_balanced` policy, chosen with `evpl_listener_set_placement()`.
 
 **Flexibility**: Different listeners can have different attachment policies. A server might have some listeners attached to all threads and others attached to specialized threads.
 

@@ -12,6 +12,7 @@
 #include "core/bind.h"
 #include "core/endpoint.h"
 #include "core/evpl.h"
+#include "core/placement.h"
 
 /* Check the endpoints against the protocol and resolve them.  Returns 0 with
  * *local (NULL without a local endpoint) and *remote held, or -1 after
@@ -355,6 +356,7 @@ evpl_bind_prepare(
     bind->remote               = remote;
     bind->listen_id            = 0;
     bind->label[0]             = '\0';
+    bind->placement_token      = NULL;
 
     memset(bind + 1, 0, EVPL_MAX_PRIVATE);
 
@@ -373,6 +375,13 @@ evpl_close(
     if (!(bind->flags & EVPL_BIND_PENDING_CLOSED)) {
         bind->flags |= EVPL_BIND_PENDING_CLOSED;
         evpl_defer(evpl, &bind->close_deferral);
+
+        /* Give the placement slot back now rather than at destroy, which a
+         * transport may defer for a long time. */
+        if (bind->placement_token) {
+            evpl_placement_token_release(bind->placement_token);
+            bind->placement_token = NULL;
+        }
     }
 } /* evpl_close */
 

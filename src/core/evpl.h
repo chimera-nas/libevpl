@@ -296,6 +296,8 @@ struct evpl_listener_binding {
     evpl_attach_callback_t        attach_callback;
     void                         *private_data;
     int                           enabled;
+    /* Slot in listener->placement, if the listener counts connections. */
+    int                           placement_slot;
     atomic_uint                   refs;
     struct evpl_listener_binding *prev;
     struct evpl_listener_binding *next;
@@ -307,6 +309,9 @@ struct evpl_connect_request {
     struct evpl_protocol         *protocol;
     struct evpl_listener_binding *binding;
     void                         *accepted;
+    /* NULL unless the listener counts connections; moves to the accepted bind,
+     * or is released if the connection is discarded. */
+    struct evpl_placement_token  *placement_token;
     /* Copied by value from the listening bind: evpl_unlisten() may free that
      * bind before the worker runs this request. */
     uint64_t                      listen_id;
@@ -356,22 +361,30 @@ struct evpl_listen_distributed_request {
 };
 
 struct evpl_listener {
-    struct evpl_thread            *thread;
-    struct evpl_doorbell           doorbell;
-    struct evpl_bind             **binds;
-    int                            num_binds;
-    int                            max_binds;
-    struct evpl_listen_request    *requests;
+    struct evpl_thread                 *thread;
+    struct evpl_doorbell                doorbell;
+    struct evpl_bind                  **binds;
+    int                                 num_binds;
+    int                                 max_binds;
+    struct evpl_listen_request         *requests;
     /* evpl_unlisten() requests waiting for their listening bind to close;
      * touched only on the listener thread. */
-    struct evpl_listen_request    *unlistening;
-    struct evpl_listener_binding **attached;
-    int                            num_attached;
-    int                            max_attached;
-    int                            rotor;
-    int                            closing;
-    evpl_completion_t              completion;
-    void                          *completion_private;
+    struct evpl_listen_request         *unlistening;
+    struct evpl_listener_binding      **attached;
+    int                                 num_attached;
+    int                                 max_attached;
+    int                                 rotor;
+    /* Protected by EvplListenerLock.  placement is NULL unless the policy
+     * needs connection counts.  placement_fixed is set by the first attach or
+     * listen, after which the policy cannot change. */
+    const struct evpl_placement_policy *policy;
+    struct evpl_placement              *placement;
+    int                                 placement_fixed;
+    /* Listener thread only. */
+    int                                 placement_bypass_warned;
+    int                                 closing;
+    evpl_completion_t                   completion;
+    void                               *completion_private;
 };
 
 EVPL_API void * evpl_malloc(

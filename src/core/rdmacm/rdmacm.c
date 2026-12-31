@@ -191,6 +191,21 @@ struct evpl_rdmacm_id {
     struct evpl_rdmacm_sr_ring    sr_ring;
 };
 
+/* Bytes of a CM route address.  Its declared struct sockaddr member is too
+ * short for IPv6. */
+static inline socklen_t
+evpl_rdmacm_addrlen(const struct sockaddr *addr)
+{
+    switch (addr->sa_family) {
+        case AF_INET:
+            return sizeof(struct sockaddr_in);
+        case AF_INET6:
+            return sizeof(struct sockaddr_in6);
+        default:
+            return sizeof(struct sockaddr_storage);
+    } /* switch */
+} /* evpl_rdmacm_addrlen */
+
 static inline void
 evpl_rdmacm_qp_lookup_init(struct evpl_rdmacm_device *dev)
 {
@@ -461,8 +476,9 @@ evpl_rdmacm_event_callback(
 
                 listen_bind = evpl_private2bind(rdmacm_id);
 
-                remote_addr = evpl_address_init(&cm_event->id->route.addr.dst_addr,
-                                                sizeof(cm_event->id->route.addr.dst_addr));
+                remote_addr = evpl_address_init(
+                    &cm_event->id->route.addr.dst_addr,
+                    evpl_rdmacm_addrlen(&cm_event->id->route.addr.dst_addr));
 
                 accepted_id             = evpl_zalloc(sizeof(*accepted_id));
                 accepted_id->id         = cm_event->id;
@@ -543,7 +559,7 @@ evpl_rdmacm_event_callback(
                 if (!bind->local) {
                     bind->local = evpl_address_init(
                         &cm_event->id->route.addr.src_addr,
-                        sizeof(cm_event->id->route.addr.src_addr));
+                        evpl_rdmacm_addrlen(&cm_event->id->route.addr.src_addr));
                 }
 
                 notify.notify_type   = EVPL_NOTIFY_CONNECTED;
@@ -1469,8 +1485,9 @@ evpl_rdmacm_attach(
     /* Set the local address to the actual interface address from the RDMA CM ID.
      * This is important when the server binds to 0.0.0.0/:: because the route.addr.src_addr
      * contains the actual interface IP the client connected to. */
-    bind->local = evpl_address_init(&accepted_id->id->route.addr.src_addr,
-                                    sizeof(accepted_id->id->route.addr.src_addr));
+    bind->local = evpl_address_init(
+        &accepted_id->id->route.addr.src_addr,
+        evpl_rdmacm_addrlen(&accepted_id->id->route.addr.src_addr));
 
     rdmacm_id->rdmacm      = rdmacm;
     rdmacm_id->stream      = bind->protocol->stream;
