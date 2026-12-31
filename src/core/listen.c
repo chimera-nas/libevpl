@@ -15,6 +15,7 @@
 #include "core/endpoint.h"
 #include "core/evpl_shared.h"
 #include "core/evpl.h"
+#include "core/placement.h"
 
 static evpl_mutex_t         EvplListenerLock = EVPL_MUTEX_INITIALIZER;
 
@@ -111,6 +112,8 @@ evpl_listener_accept(
     struct evpl_listener         *listener = private_data;
     struct evpl_listener_binding *binding;
     struct evpl_connect_request  *request;
+    struct evpl_placement_token  *token = NULL;
+    int                           index;
 
     evpl_mutex_lock(&EvplListenerLock);
 
@@ -120,9 +123,18 @@ evpl_listener_accept(
         return;
     }
 
-    binding = listener->attached[listener->rotor];
+    if (listener->placement) {
+        token = evpl_placement_acquire(listener->placement, remote_address,
+                                       listener->rotor, &index);
+    } else {
+        index = listener->policy->choose(NULL, listener->num_attached,
+                                         listener->rotor);
+    }
 
-    listener->rotor++;
+    binding = listener->attached[index];
+
+    /* Rotation resumes after the worker just used. */
+    listener->rotor = index + 1;
 
     if (listener->rotor >= listener->num_attached) {
         listener->rotor = 0;
@@ -138,8 +150,9 @@ evpl_listener_accept(
     request->protocol       = listen_bind->protocol;
     request->binding        = binding;
     atomic_fetch_add_explicit(&binding->refs, 1, memory_order_relaxed);
-    request->accepted  = accepted;
-    request->listen_id = listen_bind->listen_id;
+    request->placement_token = token;
+    request->accepted        = accepted;
+    request->listen_id       = listen_bind->listen_id;
     memcpy(request->label, listen_bind->label, sizeof(request->label));
 
     evpl_mutex_lock(&binding->evpl->lock);
@@ -295,6 +308,14 @@ evpl_listener_callback(
         if (!request->listen_id && proto->listen_distributed &&
             proto->listen_distributed(listener, request->protocol_id,
                                       request->address) == 0) {
+            /* Each worker accepts on its own socket, so nothing is placed. */
+            if (listener->policy != evpl_placement_policy_default() &&
+                !listener->placement_bypass_warned) {
+                listener->placement_bypass_warned = 1;
+                evpl_core_info("listener placement policy '%s' is ignored: "
+                               "protocol %s accepts on each worker",
+                               listener->policy->name, proto->name);
+            }
             request->status = 0;
             evpl_listen_complete(request);
             continue;
@@ -389,6 +410,8 @@ evpl_listener_create_config(struct evpl_thread_config *config)
     listener->max_binds = 64;
     listener->binds     = evpl_calloc(listener->max_binds, sizeof(struct evpl_bind *));
 
+    listener->policy = evpl_placement_policy_default();
+
     listener->max_attached = 64;
     listener->attached     = evpl_calloc(listener->max_attached, sizeof(struct evpl_listener_binding *));
 
@@ -441,6 +464,11 @@ evpl_listener_finished(void *arg)
     evpl_completion_t     callback     = listener->completion;
     void                 *private_data = listener->completion_private;
 
+    /* Connections still open keep their own references. */
+    if (listener->placement) {
+        evpl_placement_destroy(listener->placement);
+    }
+
     evpl_free(listener->binds);
     evpl_free(listener->attached);
     evpl_free(listener);
@@ -472,6 +500,47 @@ evpl_listener_destroy(struct evpl_listener *listener)
     evpl_thread_destroy(listener->thread);
     evpl_listener_finished(listener);
 } /* evpl_listener_destroy */
+
+SYMBOL_EXPORT int
+evpl_listener_set_placement(
+    struct evpl_listener *listener,
+    const char           *name)
+{
+    const struct evpl_placement_policy *policy;
+    struct evpl_placement              *placement = NULL, *old;
+
+    policy = evpl_placement_policy_find(name);
+
+    if (!policy) {
+        return EINVAL;
+    }
+
+    if (policy->needs_counts) {
+        placement = evpl_placement_create(name);
+    }
+
+    evpl_mutex_lock(&EvplListenerLock);
+
+    if (listener->placement_fixed || listener->closing) {
+        evpl_mutex_unlock(&EvplListenerLock);
+        if (placement) {
+            evpl_placement_destroy(placement);
+        }
+        return EBUSY;
+    }
+
+    old                 = listener->placement;
+    listener->policy    = policy;
+    listener->placement = placement;
+
+    evpl_mutex_unlock(&EvplListenerLock);
+
+    if (old) {
+        evpl_placement_destroy(old);
+    }
+
+    return 0;
+} /* evpl_listener_set_placement */
 
 SYMBOL_EXPORT struct evpl_listener_binding *
 evpl_listener_attach(
@@ -510,6 +579,12 @@ evpl_listener_attach(
 
     listener->attached[listener->num_attached++] = binding;
 
+    listener->placement_fixed = 1;
+
+    if (listener->placement) {
+        binding->placement_slot = evpl_placement_attach(listener->placement);
+    }
+
     evpl_mutex_unlock(&EvplListenerLock);
 
     return binding;
@@ -540,6 +615,11 @@ evpl_listener_detach(
                 }
 
                 listener->num_attached--;
+
+                if (listener->placement) {
+                    evpl_placement_detach(listener->placement,
+                                          binding->placement_slot);
+                }
 
                 if (listener->rotor >= listener->num_attached) {
                     listener->rotor = 0;
@@ -589,6 +669,7 @@ evpl_listen_submit(
         evpl_address_release(request->address);
         return ECANCELED;
     }
+    listener->placement_fixed = 1;
     DL_APPEND(listener->requests, request);
     evpl_ring_doorbell(&listener->doorbell);
     evpl_mutex_unlock(&EvplListenerLock);

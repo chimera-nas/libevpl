@@ -30,6 +30,7 @@
 
 
 #include "core/evpl.h"
+#include "core/placement.h"
 #include "core/event_fn.h"
 #include "core/poll.h"
 #include "evpl/evpl.h"
@@ -680,6 +681,8 @@ evpl_ipc_callback(
                                          request->local_address, request->remote_address);
             new_bind->listen_id = request->listen_id;
             memcpy(new_bind->label, request->label, sizeof(new_bind->label));
+            /* Before any callback, which may close the bind. */
+            new_bind->placement_token = request->placement_token;
             request->binding->attach_callback(evpl, new_bind,
                                               &new_bind->notify_callback,
                                               &new_bind->segment_callback,
@@ -687,6 +690,9 @@ evpl_ipc_callback(
                                               request->binding->private_data);
             request->protocol->attach(evpl, new_bind, request->accepted);
         } else {
+            if (request->placement_token) {
+                evpl_placement_token_release(request->placement_token);
+            }
             evpl_listener_discard(evpl, request->protocol,
                                   request->remote_address, request->accepted);
         }

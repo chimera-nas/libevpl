@@ -31,39 +31,43 @@
 #define EVPL_BIND_DISCONNECTING  0x20
 
 struct evpl_bind {
-    uint64_t                serial;
-    uint64_t                created_monotonic_ns;
-    struct evpl_protocol   *protocol;
-    uint64_t                flags;
-    unsigned int            outstanding;
-    struct evpl_deferral    flush_deferral;
-    struct evpl_deferral    close_deferral;
-    evpl_notify_callback_t  notify_callback;
-    evpl_segment_callback_t segment_callback;       /* only for dgram-on-stream */
-    evpl_accept_callback_t  accept_callback;       /* only for listeners */
-    void                   *private_data;
+    uint64_t                     serial;
+    uint64_t                     created_monotonic_ns;
+    struct evpl_protocol        *protocol;
+    uint64_t                     flags;
+    unsigned int                 outstanding;
+    struct evpl_deferral         flush_deferral;
+    struct evpl_deferral         close_deferral;
+    evpl_notify_callback_t       notify_callback;
+    evpl_segment_callback_t      segment_callback;  /* only for dgram-on-stream */
+    evpl_accept_callback_t       accept_callback;  /* only for listeners */
+    void                        *private_data;
 
-    struct evpl_bind       *prev;
-    struct evpl_bind       *next;
+    struct evpl_bind            *prev;
+    struct evpl_bind            *next;
 
-    struct evpl_iovec_ring  iovec_send;
-    struct evpl_iovec_ring  iovec_recv;
-    struct evpl_iovec_ring  iovec_rdma_read;
+    struct evpl_iovec_ring       iovec_send;
+    struct evpl_iovec_ring       iovec_recv;
+    struct evpl_iovec_ring       iovec_rdma_read;
     /* Framed, ready-to-write output for transports that add per-message framing
      * (TCP_RDMA emulation).  Kept separate from iovec_send -- which stages the
      * raw payload paired positionally with dgram_send -- so framed output and a
      * mid-flush ack can never be mis-paired with a later send's payload. */
-    struct evpl_iovec_ring  iovec_send_framed;
-    struct evpl_dgram_ring  dgram_read;
-    struct evpl_dgram_ring  dgram_send;
+    struct evpl_iovec_ring       iovec_send_framed;
+    struct evpl_dgram_ring       dgram_read;
+    struct evpl_dgram_ring       dgram_send;
 
-    struct evpl_address    *local;
-    struct evpl_address    *remote;
+    struct evpl_address         *local;
+    struct evpl_address         *remote;
 
     /* Set on a listening bind by evpl_listen_ns() and copied onto each bind
      * it accepts; "" and 0 otherwise. */
-    uint64_t                listen_id;
-    char                    label[EVPL_LABEL_MAX];
+    uint64_t                     listen_id;
+    char                         label[EVPL_LABEL_MAX];
+
+    /* Held by a connection counted by its listener's placement policy, from
+     * accept until the first evpl_close(). */
+    struct evpl_placement_token *placement_token;
     /* protocol specific private data follows */
 };
 

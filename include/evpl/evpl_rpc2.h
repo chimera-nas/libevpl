@@ -283,6 +283,15 @@ evpl_rpc2_server_init(
     struct evpl_rpc2_program **programs,
     int                        nprograms);
 
+/* Choose how the server's connections are spread over the attached threads; see
+ * evpl_listener_set_placement() for the names and return values.  Call before
+ * evpl_rpc2_server_attach() and evpl_rpc2_server_start().  Returns EINVAL on a
+ * stopped server. */
+EVPL_RPC2_API int
+evpl_rpc2_server_set_placement(
+    struct evpl_rpc2_server *server,
+    const char              *name);
+
 /* Begin serving on endpoint.  Returns 0, or -1 if the listen could not be
  * established -- see evpl_listen(). */
 EVPL_RPC2_API int

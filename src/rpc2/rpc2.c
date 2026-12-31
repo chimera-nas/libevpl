@@ -5507,6 +5507,18 @@ evpl_rpc2_server_init(
 } /* evpl_rpc2_listen */
 
 SYMBOL_EXPORT int
+evpl_rpc2_server_set_placement(
+    struct evpl_rpc2_server *server,
+    const char              *name)
+{
+    if (!server->listener) {
+        return EINVAL;
+    }
+
+    return evpl_listener_set_placement(server->listener, name);
+} /* evpl_rpc2_server_set_placement */
+
+SYMBOL_EXPORT int
 evpl_rpc2_server_start(
     struct evpl_rpc2_server *server,
     int                      protocol,

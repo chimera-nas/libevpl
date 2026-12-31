@@ -6,6 +6,21 @@ unit_test(core init_no_config init_no_config.c)
 unit_test_all_mechs(core destroy_pending destroy_pending.c)
 unit_test_all_mechs(core listener_lifetime listener_lifetime.c)
 
+# Listener connection placement.  The test uses POSIX threads and AF_UNIX
+# addresses.  The io_uring case checks that the peer is identified there too.
+if(NOT WIN32)
+    unit_test_all_mechs(core listener_placement listener_placement.c)
+
+    if(HAVE_IO_URING)
+        add_test(NAME libevpl/core/listener_placement_io_uring
+                 COMMAND $<TARGET_FILE:core_listener_placement> io_uring)
+        set_tests_properties(libevpl/core/listener_placement_io_uring PROPERTIES
+            RESOURCE_LOCK evpl_net
+            TIMEOUT 60
+            ENVIRONMENT "TEST_FILE=${CMAKE_CURRENT_SOURCE_DIR}/listener_placement.c")
+    endif()
+endif()
+
 # Listen and connect inside named network namespaces under /run/netns, with a
 # label on the listen.  The test puts itself in a network and a mount
 # namespace of its own before it binds anything, so it is registered without

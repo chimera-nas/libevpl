@@ -83,6 +83,42 @@ EVPL_API void
 evpl_listener_destroy(
     struct evpl_listener *listener);
 
+/*
+ * How the listener chooses the attached worker for each connection it accepts.
+ *
+ * "round_robin" (the default) takes the workers in turn.
+ *
+ * "client_balanced" takes the worker with the fewest live connections from the
+ * connecting client, then the fewest live connections on this listener, then
+ * the next in rotation.  A client is its source IP address, whatever the port;
+ * an IPv4-mapped IPv6 address is the IPv4 client, and a link-local IPv6
+ * address is told apart by its scope id.  A peer with no IP address (unix,
+ * inproc) is placed by the listener total and the rotation.  A connection is
+ * live until the first evpl_close() of its bind.
+ *
+ * The policy does not apply to a listen that a protocol distributes over the
+ * workers, each accepting on its own socket (io_uring TCP with zero-copy
+ * receive); one message is logged when that happens.
+ *
+ * Call before the first evpl_listener_attach() or listen on the listener.
+ * Returns 0, EINVAL for an unknown name, or EBUSY when called too late or
+ * while the listener is being destroyed.
+ */
+EVPL_API int
+evpl_listener_set_placement(
+    struct evpl_listener *listener,
+    const char           *name);
+
+/* 1 if evpl_listener_set_placement() knows name, 0 if not or name is NULL. */
+EVPL_API int
+evpl_listener_placement_is_valid(
+    const char *name);
+
+/* The valid names, index 0 upward, the default first; NULL past the last. */
+EVPL_API const char *
+evpl_listener_placement_name(
+    unsigned int index);
+
 EVPL_API struct evpl_listener_binding *
 evpl_listener_attach(
     struct evpl           *evpl,
