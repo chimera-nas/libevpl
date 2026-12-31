@@ -226,7 +226,8 @@ evpl_xlio_socket_accept(
 
     xlio = evpl_framework_private(evpl, EVPL_FRAMEWORK_XLIO);
 
-    srcaddr = evpl_address_alloc();
+    srcaddr          = evpl_address_alloc();
+    srcaddr->addrlen = sizeof(srcaddr->sa);
 
     xlio->extra->xlio_socket_getpeername(sock, srcaddr->addr, &srcaddr->addrlen);
 

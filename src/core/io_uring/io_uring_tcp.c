@@ -950,6 +950,12 @@ evpl_io_uring_tcp_accept_callback(
 
     remote_addr->addrlen = sizeof(remote_addr->sa);
 
+    /* The multishot accept returns no peer address.  A peer that has already
+     * gone leaves it unset. */
+    if (getpeername(req->res, remote_addr->addr, &remote_addr->addrlen)) {
+        remote_addr->addrlen = sizeof(remote_addr->sa);
+    }
+
     accepted_socket = evpl_zalloc(sizeof(*accepted_socket));
 
     accepted_socket->fd = req->res;
